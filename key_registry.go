@@ -342,9 +342,9 @@ func (kr *KeyRegistry) LatestDataKey() (*pb.DataKey, error) {
 		return nil, err
 	}
 	// Otherwise Increment the KeyID and generate new datakey.
-	kr.nextKeyID++
+	newKeyID := kr.nextKeyID + 1
 	dk := &pb.DataKey{
-		KeyId:     kr.nextKeyID,
+		KeyId:     newKeyID,
 		Data:      k,
 		CreatedAt: time.Now().Unix(),
 		Iv:        iv,
@@ -363,6 +363,7 @@ func (kr *KeyRegistry) LatestDataKey() (*pb.DataKey, error) {
 	}
 	// storeDatakey encrypts the datakey So, placing un-encrypted key in the memory.
 	dk.Data = k
+	kr.nextKeyID = newKeyID
 	kr.lastCreated = dk.CreatedAt
 	kr.dataKeys[kr.nextKeyID] = dk
 	return dk, nil
