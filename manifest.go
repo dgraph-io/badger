@@ -207,26 +207,96 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Maybe we could use O_APPEND instead (on certain file systems)
 	mf.appendLock.Lock()
 	defer mf.appendLock.Unlock()
+
+	// Snapshot the touched ids so a write/sync failure can be rolled back (badger#2371).
+	undo := captureUndo(&mf.manifest, changesParam)
 	if err := applyChangeSet(&mf.manifest, &changes, opt); err != nil {
 		return err
 	}
 	// Rewrite manifest if it'd shrink by 1/10 and it's big enough to care
 	if mf.manifest.Deletions > mf.deletionsRewriteThreshold &&
 		mf.manifest.Deletions > manifestDeletionsRatio*(mf.manifest.Creations-mf.manifest.Deletions) {
-		if err := mf.rewrite(); err != nil {
-			return err
-		}
-	} else {
-		var lenCrcBuf [8]byte
-		binary.BigEndian.PutUint32(lenCrcBuf[0:4], uint32(len(buf)))
-		binary.BigEndian.PutUint32(lenCrcBuf[4:8], crc32.Checksum(buf, y.CastagnoliCrcTable))
-		buf = append(lenCrcBuf[:], buf...)
-		if _, err := mf.fp.Write(buf); err != nil {
-			return err
-		}
+		// rewrite fsyncs+renames internally; a failure can happen after that succeeds, so there's nothing safe to roll back.
+		return mf.rewrite()
 	}
 
-	return syncFunc(mf.fp)
+	offset, err := mf.fp.Seek(0, io.SeekEnd)
+	if err != nil {
+		undo.apply(&mf.manifest)
+		return err
+	}
+
+	var lenCrcBuf [8]byte
+	binary.BigEndian.PutUint32(lenCrcBuf[0:4], uint32(len(buf)))
+	binary.BigEndian.PutUint32(lenCrcBuf[4:8], crc32.Checksum(buf, y.CastagnoliCrcTable))
+	buf = append(lenCrcBuf[:], buf...)
+	if _, err := mf.fp.Write(buf); err != nil {
+		undo.apply(&mf.manifest)
+		_ = mf.fp.Truncate(offset)
+		return err
+	}
+
+	if err := syncFunc(mf.fp); err != nil {
+		undo.apply(&mf.manifest)
+		// The write above may already be durable despite this sync failing; truncate
+		// it back out so a later, unrelated sync on this fd can't persist it anyway.
+		if terr := mf.fp.Truncate(offset); terr == nil {
+			_ = syncFunc(mf.fp)
+		}
+		return err
+	}
+	return nil
+}
+
+// manifestUndo reverses exactly the entries one changeset can touch.
+type manifestUndo struct {
+	tables               map[uint64]TableManifest // prior value for ids that existed
+	created              map[uint64]struct{}      // ids that did not exist before
+	creations, deletions int
+}
+
+// captureUndo snapshots, before applying changes, only the ids changes can affect.
+func captureUndo(m *Manifest, changes []*pb.ManifestChange) manifestUndo {
+	u := manifestUndo{
+		tables:    make(map[uint64]TableManifest),
+		created:   make(map[uint64]struct{}),
+		creations: m.Creations,
+		deletions: m.Deletions,
+	}
+	for _, c := range changes {
+		if _, ok := u.tables[c.Id]; ok {
+			continue
+		}
+		if _, ok := u.created[c.Id]; ok {
+			continue
+		}
+		if tm, ok := m.Tables[c.Id]; ok {
+			u.tables[c.Id] = tm
+		} else {
+			u.created[c.Id] = struct{}{}
+		}
+	}
+	return u
+}
+
+func (u manifestUndo) apply(m *Manifest) {
+	for id := range u.created {
+		if tm, ok := m.Tables[id]; ok {
+			delete(m.Tables, id)
+			if int(tm.Level) < len(m.Levels) {
+				delete(m.Levels[tm.Level].Tables, id)
+			}
+		}
+	}
+	for id, tm := range u.tables {
+		m.Tables[id] = tm
+		for len(m.Levels) <= int(tm.Level) {
+			m.Levels = append(m.Levels, levelManifest{Tables: make(map[uint64]struct{})})
+		}
+		m.Levels[tm.Level].Tables[id] = struct{}{}
+	}
+	m.Creations = u.creations
+	m.Deletions = u.deletions
 }
 
 // this function is saved here to allow injection of fake filesystem latency at test time.

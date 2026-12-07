@@ -283,3 +283,64 @@ func TestConcurrentManifestCompaction(t *testing.T) {
 
 	require.NoError(t, mf.close())
 }
+
+func TestAddChangesRollsBackManifestOnSyncFailure(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+
+	original := syncFunc
+	t.Cleanup(func() { syncFunc = original })
+	syncFunc = func(f *os.File) error {
+		return fmt.Errorf("simulated fsync failure")
+	}
+
+	err = mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt)
+	require.Error(t, err)
+	require.Empty(t, mf.manifest.Tables, "a failed sync must not leave the manifest believing table 1 exists")
+
+	syncFunc = original
+
+	err = mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt)
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, mf.manifest.Tables)
+}
+
+// A failed sync must not leave its bytes durable either: a later, unrelated
+// successful sync on the same fd must not flush them out from under the rollback.
+func TestAddChangesTruncatesOnDiskOnSyncFailure(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+
+	original := syncFunc
+	t.Cleanup(func() { syncFunc = original })
+	syncFunc = func(f *os.File) error {
+		return fmt.Errorf("simulated fsync failure")
+	}
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+
+	syncFunc = original
+	require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
+	require.NoError(t, mf.close())
+
+	mf, m, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, m.Tables)
+}
