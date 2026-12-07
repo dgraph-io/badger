@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -146,4 +147,38 @@ func TestKeyRegistryInMemory(t *testing.T) {
 	require.Equal(t, 2, len(kr.dataKeys))
 	require.NoError(t, err)
 	require.NoError(t, kr.Close())
+}
+
+func TestLatestDataKeyWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	opt := KeyRegistryOptions{
+		Dir:                           dir,
+		EncryptionKey:                 []byte("0123456789abcdef"),
+		EncryptionKeyRotationDuration: time.Hour,
+	}
+	kr, err := OpenKeyRegistry(opt)
+	require.NoError(t, err)
+
+	dk1, err := kr.LatestDataKey()
+	require.NoError(t, err)
+	require.NotNil(t, dk1)
+	require.Equal(t, uint64(1), dk1.KeyId)
+
+	// Close the file descriptor so subsequent write fails.
+	require.NoError(t, kr.fp.Close())
+
+	// Force rotation.
+	kr.lastCreated = 0
+	_, err = kr.LatestDataKey()
+	require.Error(t, err)
+
+	// nextKeyID should not be incremented on write failure.
+	require.Equal(t, uint64(1), kr.nextKeyID)
+
+	// Reset lastCreated to now: validKey() should return dk1, not (nil, nil).
+	kr.lastCreated = time.Now().Unix()
+	dk2, err := kr.LatestDataKey()
+	require.NoError(t, err)
+	require.NotNil(t, dk2)
+	require.Equal(t, uint64(1), dk2.KeyId)
 }
