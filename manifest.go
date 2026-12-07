@@ -207,6 +207,12 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Maybe we could use O_APPEND instead (on certain file systems)
 	mf.appendLock.Lock()
 	defer mf.appendLock.Unlock()
+
+	// applyChangeSet mutates mf.manifest before the change is durable. Keep a copy so a
+	// write or sync failure below can be rolled back; otherwise mf.manifest ends up
+	// believing a table exists that was never actually persisted, and a later rewrite
+	// durably writes that false state (badger#2371).
+	before := mf.manifest.deepCopy()
 	if err := applyChangeSet(&mf.manifest, &changes, opt); err != nil {
 		return err
 	}
@@ -214,6 +220,7 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	if mf.manifest.Deletions > mf.deletionsRewriteThreshold &&
 		mf.manifest.Deletions > manifestDeletionsRatio*(mf.manifest.Creations-mf.manifest.Deletions) {
 		if err := mf.rewrite(); err != nil {
+			mf.manifest = before
 			return err
 		}
 	} else {
@@ -222,11 +229,38 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 		binary.BigEndian.PutUint32(lenCrcBuf[4:8], crc32.Checksum(buf, y.CastagnoliCrcTable))
 		buf = append(lenCrcBuf[:], buf...)
 		if _, err := mf.fp.Write(buf); err != nil {
+			mf.manifest = before
 			return err
 		}
 	}
 
-	return syncFunc(mf.fp)
+	if err := syncFunc(mf.fp); err != nil {
+		mf.manifest = before
+		return err
+	}
+	return nil
+}
+
+// deepCopy returns an independent copy of m, safe to mutate without affecting m.
+func (m Manifest) deepCopy() Manifest {
+	tables := make(map[uint64]TableManifest, len(m.Tables))
+	for id, tm := range m.Tables {
+		tables[id] = tm
+	}
+	levels := make([]levelManifest, len(m.Levels))
+	for i, l := range m.Levels {
+		ids := make(map[uint64]struct{}, len(l.Tables))
+		for id := range l.Tables {
+			ids[id] = struct{}{}
+		}
+		levels[i] = levelManifest{Tables: ids}
+	}
+	return Manifest{
+		Levels:    levels,
+		Tables:    tables,
+		Creations: m.Creations,
+		Deletions: m.Deletions,
+	}
 }
 
 // this function is saved here to allow injection of fake filesystem latency at test time.
