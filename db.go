@@ -115,6 +115,16 @@ type DB struct {
 	blockWrites atomic.Int32
 	isClosed    atomic.Uint32
 
+	// latchedSyncErr records the first WAL/value-log sync failure on the
+	// SyncWrites write path. Once set, every subsequent write fails with
+	// this error until the DB is reopened: after a failed fsync the OS may
+	// have dropped dirty pages belonging to previously acknowledged
+	// writes, and a later successful fsync does not guarantee that data
+	// reached disk, so acknowledging further writes would break the
+	// SyncWrites durability contract (#2374). Reads, Close and memtable
+	// flushes are unaffected.
+	latchedSyncErr atomic.Pointer[error]
+
 	// gcActive is set while a vlog GC rewrite (scan + write-back) is in flight,
 	// and gcDiscardTs records the DB's max version captured at its start. While
 	// active, last-level compaction clamps its discard threshold to gcDiscardTs
@@ -859,9 +869,49 @@ func (db *DB) writeToLSM(b *request) error {
 		}
 	}
 	if db.opt.SyncWrites {
-		return db.mt.SyncWAL()
+		if err := db.syncWAL(); err != nil {
+			return db.latchSyncError(err)
+		}
 	}
 	return nil
+}
+
+// latchSyncError records err as the DB's latched sync error if none is
+// recorded yet and returns the latched error, which wraps both
+// ErrSyncFailed and the original sync error. The first failure wins:
+// it is the one that may have lost acknowledged data.
+func (db *DB) latchSyncError(err error) error {
+	wrapped := fmt.Errorf("%w: %w", ErrSyncFailed, err)
+	if db.latchedSyncErr.CompareAndSwap(nil, &wrapped) {
+		return wrapped
+	}
+	return *db.latchedSyncErr.Load()
+}
+
+// syncError returns the latched sync error, or nil if no sync has failed.
+func (db *DB) syncError() error {
+	if p := db.latchedSyncErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// syncWAL syncs the active memtable's WAL. Tests can inject a failure via
+// db.walSyncHook.
+func (db *DB) syncWAL() error {
+	if db.walSyncHook != nil {
+		return db.walSyncHook()
+	}
+	return db.mt.SyncWAL()
+}
+
+// syncValueLogFile syncs a value-log file. Tests can inject a failure via
+// db.vlogSyncHook.
+func (db *DB) syncValueLogFile(lf *logFile) error {
+	if db.vlogSyncHook != nil {
+		return db.vlogSyncHook()
+	}
+	return lf.Sync()
 }
 
 // writeRequests is called serially by only one goroutine.
@@ -875,6 +925,12 @@ func (db *DB) writeRequests(reqs []*request) error {
 			r.Err = err
 			r.Wg.Done()
 		}
+	}
+	// Once a sync has failed, no further write may be acknowledged until
+	// the DB is reopened (#2374).
+	if err := db.syncError(); err != nil {
+		done(err)
+		return err
 	}
 	db.opt.Debugf("writeRequests called. Writing to value log")
 	err := db.vlog.write(reqs)

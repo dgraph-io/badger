@@ -46,6 +46,13 @@ type testOnlyDBExtensions struct {
 	// inject a delete + compaction into the race window to reproduce the
 	// GC write-back race deterministically.
 	vlogGCPauseHook func()
+
+	// walSyncHook and vlogSyncHook, when non-nil, are called in place of
+	// the real WAL / value-log sync on the SyncWrites write path; a
+	// non-nil return is treated as that sync failing. Nil in production.
+	// Tests set them to inject sync failures (#2374).
+	walSyncHook  func() error
+	vlogSyncHook func() error
 }
 
 // logToSyncChan sends a message to the DB's syncChan. Note that we expect

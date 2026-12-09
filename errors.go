@@ -89,6 +89,14 @@ var (
 	ErrTruncateNeeded = stderrors.New(
 		"Log truncate required to run DB. This might result in data loss")
 
+	// ErrSyncFailed is returned, wrapping the underlying sync error, when a
+	// WAL or value-log sync fails on the SyncWrites write path. The error
+	// is latched: every subsequent write fails with it until the DB is
+	// reopened, because after a failed fsync previously acknowledged writes
+	// may have been lost and a later successful fsync does not guarantee
+	// they reached disk.
+	ErrSyncFailed = stderrors.New("sync failed; writes are latched until the DB is reopened")
+
 	// ErrBlockedWrites is returned if the user called DropAll. During the process of dropping all
 	// data from Badger, we stop accepting new writes, by returning this error.
 	ErrBlockedWrites = stderrors.New("Writes are blocked, possibly due to DropAll or Close")
