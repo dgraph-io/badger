@@ -511,6 +511,7 @@ func (vlog *valueLog) populateFilesMap() error {
 		found[fid] = struct{}{}
 
 		lf := &logFile{
+			db:       vlog.db,
 			fid:      uint32(fid),
 			path:     vlog.fpath(uint32(fid)),
 			registry: vlog.db.registry,
@@ -527,6 +528,7 @@ func (vlog *valueLog) createVlogFile() (*logFile, error) {
 	fid := vlog.maxFid + 1
 	path := vlog.fpath(fid)
 	lf := &logFile{
+		db:       vlog.db,
 		fid:      fid,
 		path:     path,
 		registry: vlog.db.registry,
@@ -814,9 +816,14 @@ func estimateRequestSize(req *request) uint64 {
 }
 
 // write is thread-unsafe by design and should not be called concurrently.
-func (vlog *valueLog) write(reqs []*request) error {
+func (vlog *valueLog) write(reqs []*request) (err error) {
 	if vlog.db.opt.InMemory {
 		return nil
+	}
+	// StreamWriter reaches the value log without going through
+	// writeRequests, so check the latched sync error here as well (#2374).
+	if err := vlog.db.syncError(); err != nil {
+		return err
 	}
 	// Validate writes before writing to vlog. Because, we don't want to partially write and return
 	// an error.
@@ -829,10 +836,22 @@ func (vlog *valueLog) write(reqs []*request) error {
 	curlf := vlog.filesMap[maxFid]
 	vlog.filesLock.RUnlock()
 
+	// Sync the file holding this batch's entries before the batch can be
+	// acknowledged. curlf is captured by reference: if the batch rotated
+	// the value log, the old file was already synced by doneWriting and
+	// curlf now points at the new file holding the rest of the batch, so
+	// syncing curlf here covers every file the batch wrote to. A sync
+	// failure fails the current batch and latches all later writes
+	// (#2374); previously it was only logged and the batch was
+	// acknowledged anyway.
 	defer func() {
-		if vlog.opt.SyncWrites {
-			if err := curlf.Sync(); err != nil {
-				vlog.opt.Errorf("Error while curlf sync: %v\n", err)
+		if !vlog.opt.SyncWrites {
+			return
+		}
+		if syncErr := vlog.db.syncValueLogFile(curlf); syncErr != nil {
+			latched := vlog.db.latchSyncError(syncErr)
+			if err == nil {
+				err = latched
 			}
 		}
 	}()

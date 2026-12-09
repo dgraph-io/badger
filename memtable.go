@@ -108,6 +108,7 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 	}
 
 	mt.wal = &logFile{
+		db:       db,
 		fid:      uint32(fid),
 		path:     filepath,
 		registry: db.registry,
@@ -248,6 +249,9 @@ func (mt *memTable) replayFunction(opt Options) func(Entry, valuePointer) error 
 
 type logFile struct {
 	*z.MmapFile
+	// db is the owning DB, used to latch sync failures on the write path
+	// (#2374). Set for both WAL and value-log files.
+	db   *DB
 	path string
 	// This is a lock on the log file. It guards the fd’s value, the file’s
 	// existence and the file’s memory map.
@@ -407,7 +411,20 @@ func (lf *logFile) generateIV(offset uint32) []byte {
 
 func (lf *logFile) doneWriting(offset uint32) error {
 	if lf.opt.SyncWrites {
-		if err := lf.Sync(); err != nil {
+		var err error
+		if lf.db != nil {
+			err = lf.db.syncValueLogFile(lf)
+		} else {
+			err = lf.Sync()
+		}
+		if err != nil {
+			// Latch the failure like any other sync failure on the write
+			// path (#2374): the file being rotated may hold previously
+			// acknowledged writes.
+			if lf.db != nil {
+				return fmt.Errorf("unable to sync value log %q: %w", lf.path,
+					lf.db.latchSyncError(err))
+			}
 			return y.Wrapf(err, "Unable to sync value log: %q", lf.path)
 		}
 	}
