@@ -849,10 +849,10 @@ func (vlog *valueLog) write(reqs []*request) (err error) {
 			return
 		}
 		if syncErr := vlog.db.syncValueLogFile(curlf); syncErr != nil {
-			latched := vlog.db.latchSyncError(syncErr)
-			if err == nil {
-				err = latched
-			}
+			// Join rather than replace: if the batch already failed
+			// (e.g. creating the next vlog file), the caller must
+			// still be able to detect ErrSyncFailed.
+			err = errors.Join(err, vlog.db.latchSyncError(syncErr))
 		}
 	}()
 

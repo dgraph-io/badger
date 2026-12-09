@@ -146,6 +146,47 @@ func TestSyncErrorLatchValueLogRotation(t *testing.T) {
 	require.ErrorIs(t, err, ErrSyncFailed)
 }
 
+// If rotation succeeds but creating the next value-log file fails, and the
+// deferred per-batch sync then fails too, the returned error must carry
+// both causes: the caller has to be able to detect ErrSyncFailed even
+// though the batch already failed for another reason.
+func TestSyncErrorLatchValueLogCreateAndSyncFail(t *testing.T) {
+	db, dir := openSyncWritesDB(t, func(opt *Options) {
+		opt.ValueThreshold = 1
+		opt.ValueLogFileSize = 1 << 20
+	})
+	defer func() { require.NoError(t, db.Close()) }()
+
+	bigVal := make([]byte, 600<<10)
+	setBig := func(key string) error {
+		return db.Update(func(txn *Txn) error {
+			return txn.Set([]byte(key), bigVal)
+		})
+	}
+
+	var syncCalls atomic.Int32
+	db.vlogSyncHook = func() error {
+		// Call #1: per-batch sync of the first write. Call #2: rotation
+		// sync in doneWriting. Call #3: deferred per-batch sync, which
+		// fails after the file-creation error below.
+		if syncCalls.Add(1) == 3 {
+			return errInjectedSync
+		}
+		return nil
+	}
+	require.NoError(t, setBig("k0"))
+
+	// Block creation of the next value-log file so rotation fails after
+	// its sync succeeds.
+	blocker := vlogFilePath(dir, db.vlog.maxFid+1)
+	require.NoError(t, os.Mkdir(blocker, 0o755))
+
+	err := setBig("k1")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrSyncFailed)
+	require.ErrorIs(t, err, errInjectedSync)
+}
+
 // Without SyncWrites there is no per-write durability promise and no
 // sync on the write path, so nothing latches.
 func TestSyncErrorNoLatchWithoutSyncWrites(t *testing.T) {
