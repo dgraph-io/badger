@@ -25,7 +25,7 @@ type oracle struct {
 	isManaged       bool // Does not change value, so no locking required.
 	detectConflicts bool // Determines if the txns should be checked for conflicts.
 
-	sync.Mutex // For nextTxnTs and commits.
+	sync.RWMutex // For nextTxnTs and commits.
 	// writeChLock lock is for ensuring that transactions go to the write
 	// channel in the same order as their commit timestamps.
 	writeChLock sync.Mutex
@@ -81,10 +81,14 @@ func (o *oracle) readTs() uint64 {
 	}
 
 	var readTs uint64
-	o.Lock()
+	// Readers register their read marks under the read lock, so a commit
+	// waits for the registrations but readers do not wait for each other.
+	// The watermark serializes Begin and Done itself, so concurrent readers
+	// may register in any order.
+	o.RLock()
 	readTs = o.nextTxnTs - 1
 	o.readMark.Begin(readTs)
-	o.Unlock()
+	o.RUnlock()
 
 	// Wait for all txns which have no conflicts, have been assigned a commit
 	// timestamp and are going through the write to value log and LSM tree
