@@ -299,8 +299,13 @@ func TestAddChangesRollsBackManifestOnSyncFailure(t *testing.T) {
 
 	original := syncFunc
 	t.Cleanup(func() { syncFunc = original })
+	failed := false
 	syncFunc = func(f *os.File) error {
-		return fmt.Errorf("simulated fsync failure")
+		if !failed {
+			failed = true
+			return fmt.Errorf("simulated fsync failure")
+		}
+		return nil
 	}
 
 	err = mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt)
@@ -314,8 +319,7 @@ func TestAddChangesRollsBackManifestOnSyncFailure(t *testing.T) {
 	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, mf.manifest.Tables)
 }
 
-// A failed sync must not leave its bytes durable either: a later, unrelated
-// successful sync on the same fd must not flush them out from under the rollback.
+// The failed bytes must be cut from the file too, or a later sync would persist them.
 func TestAddChangesTruncatesOnDiskOnSyncFailure(t *testing.T) {
 	dir, err := os.MkdirTemp("", "badger-test")
 	require.NoError(t, err)
@@ -330,8 +334,13 @@ func TestAddChangesTruncatesOnDiskOnSyncFailure(t *testing.T) {
 
 	original := syncFunc
 	t.Cleanup(func() { syncFunc = original })
+	failed := false
 	syncFunc = func(f *os.File) error {
-		return fmt.Errorf("simulated fsync failure")
+		if !failed {
+			failed = true
+			return fmt.Errorf("simulated fsync failure")
+		}
+		return nil
 	}
 	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
 
@@ -343,4 +352,28 @@ func TestAddChangesTruncatesOnDiskOnSyncFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, mf.close()) }()
 	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, m.Tables)
+}
+
+// If the file can't be cleaned up after a failed sync, memory and disk disagree, so
+// appends have to keep failing.
+func TestAddChangesRefusesAppendsWhenUndoFails(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+
+	original := syncFunc
+	t.Cleanup(func() { syncFunc = original })
+	syncFunc = func(f *os.File) error { return fmt.Errorf("simulated fsync failure") }
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+
+	syncFunc = original
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
 }

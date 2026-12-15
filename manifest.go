@@ -85,6 +85,10 @@ type manifestFile struct {
 
 	// Used to indicate if badger was opened in InMemory mode.
 	inMemory bool
+
+	// Set when a failed append could not be cleanly undone on disk. Memory and file
+	// disagree after that, so further appends are refused.
+	broken error
 }
 
 const (
@@ -207,8 +211,11 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Maybe we could use O_APPEND instead (on certain file systems)
 	mf.appendLock.Lock()
 	defer mf.appendLock.Unlock()
+	if mf.broken != nil {
+		return mf.broken
+	}
 
-	// Snapshot the touched ids so a write/sync failure can be rolled back (badger#2371).
+	// Snapshot so a failed write/sync can be undone in memory (badger#2371).
 	undo := captureUndo(&mf.manifest, changesParam)
 	if err := applyChangeSet(&mf.manifest, &changes, opt); err != nil {
 		return err
@@ -216,7 +223,7 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Rewrite manifest if it'd shrink by 1/10 and it's big enough to care
 	if mf.manifest.Deletions > mf.deletionsRewriteThreshold &&
 		mf.manifest.Deletions > manifestDeletionsRatio*(mf.manifest.Creations-mf.manifest.Deletions) {
-		// rewrite fsyncs+renames internally; a failure can happen after that succeeds, so there's nothing safe to roll back.
+		// rewrite may fail after the rename already landed, so there's nothing safe to undo.
 		return mf.rewrite()
 	}
 
@@ -232,20 +239,29 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	buf = append(lenCrcBuf[:], buf...)
 	if _, err := mf.fp.Write(buf); err != nil {
 		undo.apply(&mf.manifest)
-		_ = mf.fp.Truncate(offset)
+		mf.undoAppend(offset)
 		return err
 	}
 
 	if err := syncFunc(mf.fp); err != nil {
 		undo.apply(&mf.manifest)
-		// The write above may already be durable despite this sync failing; truncate
-		// it back out so a later, unrelated sync on this fd can't persist it anyway.
-		if terr := mf.fp.Truncate(offset); terr == nil {
-			_ = syncFunc(mf.fp)
-		}
+		// The bytes may still reach disk on a later sync, so cut them out.
+		mf.undoAppend(offset)
 		return err
 	}
 	return nil
+}
+
+// undoAppend cuts the file back to offset. If that fails the record may survive on disk
+// while memory has forgotten it, so stop accepting appends rather than diverge silently.
+func (mf *manifestFile) undoAppend(offset int64) {
+	if err := mf.fp.Truncate(offset); err != nil {
+		mf.broken = y.Wrapf(err, "manifest append could not be undone")
+		return
+	}
+	if err := syncFunc(mf.fp); err != nil {
+		mf.broken = y.Wrapf(err, "manifest append could not be undone")
+	}
 }
 
 // manifestUndo reverses exactly the entries one changeset can touch.
