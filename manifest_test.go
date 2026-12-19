@@ -377,3 +377,28 @@ func TestAddChangesRefusesAppendsWhenUndoFails(t *testing.T) {
 	syncFunc = original
 	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
 }
+
+// A batch that fails partway must not leave its earlier changes applied in memory.
+func TestAddChangesRollsBackPartiallyAppliedBatch(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+
+	err = mf.addChanges([]*pb.ManifestChange{
+		newCreateChange(5, 0, 0, 0),
+		newCreateChange(5, 0, 0, 0),
+	}, db.opt)
+	require.Error(t, err)
+	require.Empty(t, mf.manifest.Tables)
+	require.Zero(t, mf.manifest.Creations)
+
+	require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(5, 0, 0, 0)}, db.opt))
+}

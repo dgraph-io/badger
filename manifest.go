@@ -218,13 +218,20 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Snapshot so a failed write/sync can be undone in memory (badger#2371).
 	undo := captureUndo(&mf.manifest, changesParam)
 	if err := applyChangeSet(&mf.manifest, &changes, opt); err != nil {
+		// A batch can fail halfway, after earlier changes were already applied.
+		undo.apply(&mf.manifest)
 		return err
 	}
 	// Rewrite manifest if it'd shrink by 1/10 and it's big enough to care
 	if mf.manifest.Deletions > mf.deletionsRewriteThreshold &&
 		mf.manifest.Deletions > manifestDeletionsRatio*(mf.manifest.Creations-mf.manifest.Deletions) {
-		// rewrite may fail after the rename already landed, so there's nothing safe to undo.
-		return mf.rewrite()
+		// rewrite may fail after the rename already landed, so memory can't be rolled back.
+		// The fd is closed or stale by then, so refuse further appends.
+		if err := mf.rewrite(); err != nil {
+			mf.broken = y.Wrapf(err, "manifest rewrite failed")
+			return err
+		}
+		return nil
 	}
 
 	offset, err := mf.fp.Seek(0, io.SeekEnd)
