@@ -86,9 +86,10 @@ type manifestFile struct {
 	// Used to indicate if badger was opened in InMemory mode.
 	inMemory bool
 
-	// Set when a failed append could not be cleanly undone on disk. Memory and file
-	// disagree after that, so further appends are refused.
-	broken error
+	// Set when a failed append could not be cut back out of the file. The next append
+	// retries the cut first, and is refused until it works.
+	undoPending bool
+	undoOffset  int64
 }
 
 const (
@@ -211,8 +212,11 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Maybe we could use O_APPEND instead (on certain file systems)
 	mf.appendLock.Lock()
 	defer mf.appendLock.Unlock()
-	if mf.broken != nil {
-		return mf.broken
+	if mf.undoPending {
+		if err := mf.cutTo(mf.undoOffset); err != nil {
+			return y.Wrapf(err, "manifest append could not be undone")
+		}
+		mf.undoPending = false
 	}
 
 	// Snapshot so a failed write/sync can be undone in memory (badger#2371).
@@ -226,12 +230,7 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	if mf.manifest.Deletions > mf.deletionsRewriteThreshold &&
 		mf.manifest.Deletions > manifestDeletionsRatio*(mf.manifest.Creations-mf.manifest.Deletions) {
 		// rewrite may fail after the rename already landed, so memory can't be rolled back.
-		// The fd is closed or stale by then, so refuse further appends.
-		if err := mf.rewrite(); err != nil {
-			mf.broken = y.Wrapf(err, "manifest rewrite failed")
-			return err
-		}
-		return nil
+		return mf.rewrite()
 	}
 
 	offset, err := mf.fp.Seek(0, io.SeekEnd)
@@ -260,15 +259,18 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 }
 
 // undoAppend cuts the file back to offset. If that fails the record may survive on disk
-// while memory has forgotten it, so stop accepting appends rather than diverge silently.
+// while memory has forgotten it, so remember to retry before the next append.
 func (mf *manifestFile) undoAppend(offset int64) {
+	if err := mf.cutTo(offset); err != nil {
+		mf.undoPending, mf.undoOffset = true, offset
+	}
+}
+
+func (mf *manifestFile) cutTo(offset int64) error {
 	if err := mf.fp.Truncate(offset); err != nil {
-		mf.broken = y.Wrapf(err, "manifest append could not be undone")
-		return
+		return err
 	}
-	if err := syncFunc(mf.fp); err != nil {
-		mf.broken = y.Wrapf(err, "manifest append could not be undone")
-	}
+	return syncFunc(mf.fp)
 }
 
 // manifestUndo reverses exactly the entries one changeset can touch.

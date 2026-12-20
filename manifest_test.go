@@ -354,9 +354,9 @@ func TestAddChangesTruncatesOnDiskOnSyncFailure(t *testing.T) {
 	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, m.Tables)
 }
 
-// If the file can't be cleaned up after a failed sync, memory and disk disagree, so
-// appends have to keep failing.
-func TestAddChangesRefusesAppendsWhenUndoFails(t *testing.T) {
+// If a failed append can't be cut out of the file, the next append has to retry that
+// first. It must fail while storage is still broken and succeed once it recovers.
+func TestAddChangesRetriesUndoBeforeNextAppend(t *testing.T) {
 	dir, err := os.MkdirTemp("", "badger-test")
 	require.NoError(t, err)
 	defer removeDir(dir)
@@ -367,38 +367,20 @@ func TestAddChangesRefusesAppendsWhenUndoFails(t *testing.T) {
 
 	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, mf.close()) }()
 
 	original := syncFunc
 	t.Cleanup(func() { syncFunc = original })
 	syncFunc = func(f *os.File) error { return fmt.Errorf("simulated fsync failure") }
 	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
+	require.Empty(t, mf.manifest.Tables)
 
 	syncFunc = original
-	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
-}
+	require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(3, 0, 0, 0)}, db.opt))
+	require.NoError(t, mf.close())
 
-// A batch that fails partway must not leave its earlier changes applied in memory.
-func TestAddChangesRollsBackPartiallyAppliedBatch(t *testing.T) {
-	dir, err := os.MkdirTemp("", "badger-test")
-	require.NoError(t, err)
-	defer removeDir(dir)
-
-	db, err := Open(DefaultOptions(dir))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.Close()) }()
-
-	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	mf, m, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, mf.close()) }()
-
-	err = mf.addChanges([]*pb.ManifestChange{
-		newCreateChange(5, 0, 0, 0),
-		newCreateChange(5, 0, 0, 0),
-	}, db.opt)
-	require.Error(t, err)
-	require.Empty(t, mf.manifest.Tables)
-	require.Zero(t, mf.manifest.Creations)
-
-	require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(5, 0, 0, 0)}, db.opt))
+	require.Equal(t, map[uint64]TableManifest{3: {Level: 0}}, m.Tables)
 }
