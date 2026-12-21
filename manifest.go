@@ -85,6 +85,11 @@ type manifestFile struct {
 
 	// Used to indicate if badger was opened in InMemory mode.
 	inMemory bool
+
+	// Set when a failed append could not be cut back out of the file. The next append
+	// retries the cut first, and is refused until it works.
+	undoPending bool
+	undoOffset  int64
 }
 
 const (
@@ -187,7 +192,24 @@ func (mf *manifestFile) close() error {
 	if mf.inMemory {
 		return nil
 	}
-	return mf.fp.Close()
+	mf.appendLock.Lock()
+	defer mf.appendLock.Unlock()
+	// A rejected record still in the file would be replayed on reopen, so retry the cut
+	// and report if it still fails.
+	var undoErr error
+	if mf.undoPending {
+		if undoErr = mf.cutTo(mf.undoOffset); undoErr == nil {
+			mf.undoPending = false
+		} else {
+			undoErr = y.Wrapf(undoErr, "manifest append could not be undone on close")
+		}
+	}
+	closeErr := mf.fp.Close()
+	if undoErr != nil {
+		// This is the error that means a rejected record can be replayed.
+		return undoErr
+	}
+	return closeErr
 }
 
 // addChanges writes a batch of changes, atomically, to the file.  By "atomically" that means when
@@ -207,26 +229,116 @@ func (mf *manifestFile) addChanges(changesParam []*pb.ManifestChange, opt Option
 	// Maybe we could use O_APPEND instead (on certain file systems)
 	mf.appendLock.Lock()
 	defer mf.appendLock.Unlock()
+	if mf.undoPending {
+		if err := mf.cutTo(mf.undoOffset); err != nil {
+			return y.Wrapf(err, "manifest append could not be undone")
+		}
+		mf.undoPending = false
+	}
+
+	// Snapshot so a failed write/sync can be undone in memory (badger#2371).
+	undo := captureUndo(&mf.manifest, changesParam)
 	if err := applyChangeSet(&mf.manifest, &changes, opt); err != nil {
+		// A batch can fail halfway, after earlier changes were already applied.
+		undo.apply(&mf.manifest)
 		return err
 	}
 	// Rewrite manifest if it'd shrink by 1/10 and it's big enough to care
 	if mf.manifest.Deletions > mf.deletionsRewriteThreshold &&
 		mf.manifest.Deletions > manifestDeletionsRatio*(mf.manifest.Creations-mf.manifest.Deletions) {
-		if err := mf.rewrite(); err != nil {
-			return err
-		}
-	} else {
-		var lenCrcBuf [8]byte
-		binary.BigEndian.PutUint32(lenCrcBuf[0:4], uint32(len(buf)))
-		binary.BigEndian.PutUint32(lenCrcBuf[4:8], crc32.Checksum(buf, y.CastagnoliCrcTable))
-		buf = append(lenCrcBuf[:], buf...)
-		if _, err := mf.fp.Write(buf); err != nil {
-			return err
-		}
+		// rewrite may fail after the rename already landed, so memory can't be rolled back.
+		return mf.rewrite()
 	}
 
+	offset, err := mf.fp.Seek(0, io.SeekEnd)
+	if err != nil {
+		undo.apply(&mf.manifest)
+		return err
+	}
+
+	var lenCrcBuf [8]byte
+	binary.BigEndian.PutUint32(lenCrcBuf[0:4], uint32(len(buf)))
+	binary.BigEndian.PutUint32(lenCrcBuf[4:8], crc32.Checksum(buf, y.CastagnoliCrcTable))
+	buf = append(lenCrcBuf[:], buf...)
+	if _, err := mf.fp.Write(buf); err != nil {
+		undo.apply(&mf.manifest)
+		mf.undoAppend(offset)
+		return err
+	}
+
+	if err := syncFunc(mf.fp); err != nil {
+		undo.apply(&mf.manifest)
+		// The bytes may still reach disk on a later sync, so cut them out.
+		mf.undoAppend(offset)
+		return err
+	}
+	return nil
+}
+
+// undoAppend cuts the file back to offset. If that fails the record may survive on disk
+// while memory has forgotten it, so remember to retry before the next append.
+func (mf *manifestFile) undoAppend(offset int64) {
+	if err := mf.cutTo(offset); err != nil {
+		mf.undoPending, mf.undoOffset = true, offset
+	}
+}
+
+func (mf *manifestFile) cutTo(offset int64) error {
+	if err := mf.fp.Truncate(offset); err != nil {
+		return err
+	}
 	return syncFunc(mf.fp)
+}
+
+// manifestUndo reverses exactly the entries one changeset can touch.
+type manifestUndo struct {
+	tables               map[uint64]TableManifest // prior value for ids that existed
+	created              map[uint64]struct{}      // ids that did not exist before
+	creations, deletions int
+}
+
+// captureUndo snapshots, before applying changes, only the ids changes can affect.
+func captureUndo(m *Manifest, changes []*pb.ManifestChange) manifestUndo {
+	u := manifestUndo{
+		tables:    make(map[uint64]TableManifest),
+		created:   make(map[uint64]struct{}),
+		creations: m.Creations,
+		deletions: m.Deletions,
+	}
+	for _, c := range changes {
+		if _, ok := u.tables[c.Id]; ok {
+			continue
+		}
+		if _, ok := u.created[c.Id]; ok {
+			continue
+		}
+		if tm, ok := m.Tables[c.Id]; ok {
+			u.tables[c.Id] = tm
+		} else {
+			u.created[c.Id] = struct{}{}
+		}
+	}
+	return u
+}
+
+func (u manifestUndo) apply(m *Manifest) {
+	for id := range u.created {
+		if tm, ok := m.Tables[id]; ok {
+			delete(m.Tables, id)
+			if int(tm.Level) < len(m.Levels) {
+				delete(m.Levels[tm.Level].Tables, id)
+			}
+		}
+	}
+	for id, tm := range u.tables {
+		m.Tables[id] = tm
+		for len(m.Levels) <= int(tm.Level) {
+			m.Levels = append(m.Levels, levelManifest{Tables: make(map[uint64]struct{})})
+		}
+		m.Levels[tm.Level].Tables[id] = struct{}{}
+	}
+	m.Creations = u.creations
+	m.Deletions = u.deletions
 }
 
 // this function is saved here to allow injection of fake filesystem latency at test time.

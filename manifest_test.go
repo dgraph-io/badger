@@ -283,3 +283,159 @@ func TestConcurrentManifestCompaction(t *testing.T) {
 
 	require.NoError(t, mf.close())
 }
+
+func TestAddChangesRollsBackManifestOnSyncFailure(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+
+	original := syncFunc
+	t.Cleanup(func() { syncFunc = original })
+	failed := false
+	syncFunc = func(f *os.File) error {
+		if !failed {
+			failed = true
+			return fmt.Errorf("simulated fsync failure")
+		}
+		return nil
+	}
+
+	err = mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt)
+	require.Error(t, err)
+	require.Empty(t, mf.manifest.Tables, "a failed sync must not leave the manifest believing table 1 exists")
+
+	syncFunc = original
+
+	err = mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt)
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, mf.manifest.Tables)
+}
+
+// The failed bytes must be cut from the file too, or a later sync would persist them.
+func TestAddChangesTruncatesOnDiskOnSyncFailure(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+
+	original := syncFunc
+	t.Cleanup(func() { syncFunc = original })
+	failed := false
+	syncFunc = func(f *os.File) error {
+		if !failed {
+			failed = true
+			return fmt.Errorf("simulated fsync failure")
+		}
+		return nil
+	}
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+
+	syncFunc = original
+	require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
+	require.NoError(t, mf.close())
+
+	mf, m, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+	require.Equal(t, map[uint64]TableManifest{2: {Level: 0}}, m.Tables)
+}
+
+// If a failed append can't be cut out of the file, the next append has to retry that
+// first. It must fail while storage is still broken and succeed once it recovers.
+func TestAddChangesRetriesUndoBeforeNextAppend(t *testing.T) {
+	dir, err := os.MkdirTemp("", "badger-test")
+	require.NoError(t, err)
+	defer removeDir(dir)
+
+	db, err := Open(DefaultOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+
+	original := syncFunc
+	t.Cleanup(func() { syncFunc = original })
+	syncFunc = func(f *os.File) error { return fmt.Errorf("simulated fsync failure") }
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+	require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(2, 0, 0, 0)}, db.opt))
+	require.Empty(t, mf.manifest.Tables)
+
+	syncFunc = original
+	require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(3, 0, 0, 0)}, db.opt))
+	require.NoError(t, mf.close())
+
+	mf, m, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mf.close()) }()
+	require.Equal(t, map[uint64]TableManifest{3: {Level: 0}}, m.Tables)
+}
+
+// Close must retry a pending cut and must not report success if it still fails, otherwise a
+// rejected record stays in the file and is replayed on reopen.
+func TestManifestCloseRetriesPendingUndo(t *testing.T) {
+	setup := func(t *testing.T) (string, *manifestFile, Options) {
+		dir, err := os.MkdirTemp("", "badger-test")
+		require.NoError(t, err)
+		t.Cleanup(func() { removeDir(dir) })
+
+		db, err := Open(DefaultOptions(dir))
+		require.NoError(t, err)
+		opt := db.opt
+		mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, opt)
+		require.NoError(t, err)
+		fi, err := mf.fp.Stat()
+		require.NoError(t, err)
+		require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, opt))
+		// Stand in for a record that was rejected but could not be cut out of the file.
+		mf.undoPending, mf.undoOffset = true, fi.Size()
+		require.NoError(t, db.Close())
+		return dir, mf, opt
+	}
+
+	t.Run("retries the cut", func(t *testing.T) {
+		dir, mf, opt := setup(t)
+		require.NoError(t, mf.close())
+		mf, m, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, opt)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, mf.close()) }()
+		require.Empty(t, m.Tables)
+	})
+
+	t.Run("reports a cut that still fails", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "badger-test")
+		require.NoError(t, err)
+		defer removeDir(dir)
+		db, err := Open(DefaultOptions(dir))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+		require.NoError(t, err)
+
+		// A failed sync followed by a failed cut leaves the record in the file.
+		original := syncFunc
+		t.Cleanup(func() { syncFunc = original })
+		syncFunc = func(f *os.File) error { return fmt.Errorf("simulated fsync failure") }
+		require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+		require.True(t, mf.undoPending)
+
+		err = mf.close()
+		require.ErrorContains(t, err, "could not be undone on close")
+		_, statErr := mf.fp.Stat()
+		require.Error(t, statErr, "the file is closed even when the cut fails")
+	})
+}
