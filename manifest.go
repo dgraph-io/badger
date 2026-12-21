@@ -204,10 +204,12 @@ func (mf *manifestFile) close() error {
 			undoErr = y.Wrapf(undoErr, "manifest append could not be undone on close")
 		}
 	}
-	if err := mf.fp.Close(); err != nil {
-		return err
+	closeErr := mf.fp.Close()
+	if undoErr != nil {
+		// This is the error that means a rejected record can be replayed.
+		return undoErr
 	}
-	return undoErr
+	return closeErr
 }
 
 // addChanges writes a batch of changes, atomically, to the file.  By "atomically" that means when

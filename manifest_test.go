@@ -417,10 +417,25 @@ func TestManifestCloseRetriesPendingUndo(t *testing.T) {
 	})
 
 	t.Run("reports a cut that still fails", func(t *testing.T) {
-		_, mf, _ := setup(t)
+		dir, err := os.MkdirTemp("", "badger-test")
+		require.NoError(t, err)
+		defer removeDir(dir)
+		db, err := Open(DefaultOptions(dir))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, db.opt)
+		require.NoError(t, err)
+
+		// A failed sync followed by a failed cut leaves the record in the file.
 		original := syncFunc
 		t.Cleanup(func() { syncFunc = original })
 		syncFunc = func(f *os.File) error { return fmt.Errorf("simulated fsync failure") }
-		require.Error(t, mf.close())
+		require.Error(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, db.opt))
+		require.True(t, mf.undoPending)
+
+		err = mf.close()
+		require.ErrorContains(t, err, "could not be undone on close")
+		_, statErr := mf.fp.Stat()
+		require.Error(t, statErr, "the file is closed even when the cut fails")
 	})
 }
