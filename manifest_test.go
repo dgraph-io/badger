@@ -384,3 +384,43 @@ func TestAddChangesRetriesUndoBeforeNextAppend(t *testing.T) {
 	defer func() { require.NoError(t, mf.close()) }()
 	require.Equal(t, map[uint64]TableManifest{3: {Level: 0}}, m.Tables)
 }
+
+// Close must retry a pending cut and must not report success if it still fails, otherwise a
+// rejected record stays in the file and is replayed on reopen.
+func TestManifestCloseRetriesPendingUndo(t *testing.T) {
+	setup := func(t *testing.T) (string, *manifestFile, Options) {
+		dir, err := os.MkdirTemp("", "badger-test")
+		require.NoError(t, err)
+		t.Cleanup(func() { removeDir(dir) })
+
+		db, err := Open(DefaultOptions(dir))
+		require.NoError(t, err)
+		opt := db.opt
+		mf, _, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, opt)
+		require.NoError(t, err)
+		fi, err := mf.fp.Stat()
+		require.NoError(t, err)
+		require.NoError(t, mf.addChanges([]*pb.ManifestChange{newCreateChange(1, 0, 0, 0)}, opt))
+		// Stand in for a record that was rejected but could not be cut out of the file.
+		mf.undoPending, mf.undoOffset = true, fi.Size()
+		require.NoError(t, db.Close())
+		return dir, mf, opt
+	}
+
+	t.Run("retries the cut", func(t *testing.T) {
+		dir, mf, opt := setup(t)
+		require.NoError(t, mf.close())
+		mf, m, err := helpOpenOrCreateManifestFile(dir, false, 0, 1000, opt)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, mf.close()) }()
+		require.Empty(t, m.Tables)
+	})
+
+	t.Run("reports a cut that still fails", func(t *testing.T) {
+		_, mf, _ := setup(t)
+		original := syncFunc
+		t.Cleanup(func() { syncFunc = original })
+		syncFunc = func(f *os.File) error { return fmt.Errorf("simulated fsync failure") }
+		require.Error(t, mf.close())
+	})
+}

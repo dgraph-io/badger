@@ -192,7 +192,22 @@ func (mf *manifestFile) close() error {
 	if mf.inMemory {
 		return nil
 	}
-	return mf.fp.Close()
+	mf.appendLock.Lock()
+	defer mf.appendLock.Unlock()
+	// A rejected record still in the file would be replayed on reopen, so retry the cut
+	// and report if it still fails.
+	var undoErr error
+	if mf.undoPending {
+		if undoErr = mf.cutTo(mf.undoOffset); undoErr == nil {
+			mf.undoPending = false
+		} else {
+			undoErr = y.Wrapf(undoErr, "manifest append could not be undone on close")
+		}
+	}
+	if err := mf.fp.Close(); err != nil {
+		return err
+	}
+	return undoErr
 }
 
 // addChanges writes a batch of changes, atomically, to the file.  By "atomically" that means when
