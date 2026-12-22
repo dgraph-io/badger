@@ -694,6 +694,14 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 	// Check overlap of the top level with the levels which are not being
 	// compacted in this compaction.
 	hasOverlap := s.checkOverlap(cd.allTables(), cd.nextLevel.level+1)
+	// An L0->L0 compaction leaves some L0 tables out (big ones, new ones, and
+	// ones being compacted), and checkOverlap above looks only at L1 and
+	// below. An older version of a key can sit in a left-out L0 table, so a
+	// tombstone dropped here would let it be read again. Keep tombstones in
+	// L0->L0; the L0->Lbase compaction that follows can drop them.
+	if cd.thisLevel.level == 0 && cd.nextLevel.level == 0 {
+		hasOverlap = true
+	}
 
 	// Pick a discard ts, so we can discard versions below this ts. We should
 	// never discard any versions starting from above this timestamp, because
