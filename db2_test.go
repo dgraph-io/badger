@@ -854,6 +854,24 @@ func TestMaxVersion(t *testing.T) {
 			require.Equal(t, N, int(ver))
 		})
 	})
+	t.Run("concurrent writes", func(t *testing.T) {
+		runBadgerTest(t, nil, func(t *testing.T, db *DB) {
+			reader := z.NewCloser(1)
+			defer reader.SignalAndWait()
+			go func() {
+				defer reader.Done()
+				for reader.Ctx().Err() == nil {
+					db.MaxVersion()
+				}
+			}()
+
+			const writes = 1000
+			for i := 0; i < writes; i++ {
+				txnSet(t, db, key(i), nil, 0)
+			}
+			require.Equal(t, writes, int(db.MaxVersion()))
+		})
+	})
 	t.Run("multiple versions", func(t *testing.T) {
 		dir, err := os.MkdirTemp("", "badger-test")
 		require.NoError(t, err)
