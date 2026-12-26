@@ -505,18 +505,24 @@ func (t *Table) KeySplits(n int, prefix []byte) []string {
 	}
 
 	oLen := t.offsetsLength()
+	if oLen == 0 {
+		return nil
+	}
 	jump := oLen / n
 	if jump == 0 {
 		jump = 1
 	}
 
+	// Fetch the index once for all sampled offsets so an encrypted table whose
+	// index is not cached does not decrypt it on every iteration.
+	index := t.fetchIndex()
 	var bo fb.BlockOffset
 	var res []string
 	for i := 0; i < oLen; i += jump {
 		if i >= oLen {
 			i = oLen - 1
 		}
-		y.AssertTrue(t.offsets(&bo, i))
+		y.AssertTrue(index.Offsets(&bo, i))
 		if bytes.HasPrefix(bo.KeyBytes(), prefix) {
 			res = append(res, string(bo.KeyBytes()))
 		}

@@ -262,11 +262,18 @@ func (itr *Iterator) seekFrom(key []byte, whence int) {
 	}
 
 	var ko fb.BlockOffset
-	idx := sort.Search(itr.t.offsetsLength(), func(idx int) bool {
-		// Offsets should never return false since we're iterating within the OffsetsLength.
-		y.AssertTrue(itr.t.offsets(&ko, idx))
-		return y.CompareKeys(ko.KeyBytes(), key) > 0
-	})
+	oLen := itr.t.offsetsLength()
+	idx := 0
+	if oLen > 0 {
+		// Fetch the index once for the whole search so an encrypted table whose
+		// index is not cached does not decrypt it for every comparison.
+		index := itr.t.fetchIndex()
+		idx = sort.Search(oLen, func(idx int) bool {
+			// Offsets should never return false since we're iterating within the OffsetsLength.
+			y.AssertTrue(index.Offsets(&ko, idx))
+			return y.CompareKeys(ko.KeyBytes(), key) > 0
+		})
+	}
 	if idx == 0 {
 		// The smallest key in our table is already strictly > key. We can return that.
 		// This is like a SeekToFirst.
