@@ -1605,3 +1605,67 @@ func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 
 	require.Len(t, deleted, cycles, "each cycle must have deleted a distinct key")
 }
+
+func TestValueLogReadInvalidResponseReleasesLock(t *testing.T) {
+	dir := t.TempDir()
+	opt := DefaultOptions(dir).WithValueThreshold(1).WithLogger(nil)
+	db, err := Open(opt)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	require.NoError(t, db.Update(func(txn *Txn) error {
+		return txn.Set([]byte("key1"), []byte("value-stored-in-vlog"))
+	}))
+
+	db.vlog.filesLock.RLock()
+	fid := db.vlog.maxFid
+	lf := db.vlog.filesMap[fid]
+	db.vlog.filesLock.RUnlock()
+
+	_, _, err = db.vlog.Read(valuePointer{Fid: fid, Offset: vlogHeaderSize, Len: 8}, nil)
+	require.Error(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		lf.lock.Lock()
+		lf.lock.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("valueLog.Read leaked the log file read lock on error")
+	}
+}
+
+func TestValueLogReadRejectsOverflowingLengths(t *testing.T) {
+	dir := t.TempDir()
+	opt := DefaultOptions(dir).WithValueThreshold(1).WithLogger(nil)
+	db, err := Open(opt)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	require.NoError(t, db.Update(func(txn *Txn) error {
+		return txn.Set([]byte("k"), make([]byte, 128))
+	}))
+
+	db.vlog.filesLock.RLock()
+	fid := db.vlog.maxFid
+	lf := db.vlog.filesMap[fid]
+	db.vlog.filesLock.RUnlock()
+
+	h := header{klen: 16, vlen: math.MaxUint32 - 8}
+	var hdrBuf [maxHeaderSize]byte
+	n := h.Encode(hdrBuf[:])
+	lf.lock.Lock()
+	copy(lf.Data[vlogHeaderSize:], hdrBuf[:n])
+	lf.lock.Unlock()
+
+	vp := valuePointer{Fid: fid, Offset: vlogHeaderSize, Len: uint32(n + 16)}
+	buf, _, readErr := db.vlog.Read(vp, nil)
+	// lf.read only returns n+16 bytes, so the bounds check sees a short value
+	// with an overflowing klen+vlen sum and must return an error instead of
+	// panicking.
+	require.Nil(t, buf)
+	require.Error(t, readErr)
+}
