@@ -993,12 +993,16 @@ func (vlog *valueLog) Read(vp valuePointer, _ *y.Slice) ([]byte, func(), error) 
 			return nil, cb, err
 		}
 	}
-	if uint32(len(kv)) < h.klen+h.vlen {
+	// Compute the end offset in 64 bits so that klen+vlen cannot overflow
+	// uint32 and bypass the bounds check below.
+	end := uint64(h.klen) + uint64(h.vlen)
+	if uint64(len(kv)) < end {
+		runCallback(cb)
 		vlog.db.opt.Errorf("Invalid read: vp: %+v", vp)
 		return nil, nil, fmt.Errorf("Invalid read: Len: %d read at:[%d:%d]",
-			len(kv), h.klen, h.klen+h.vlen)
+			len(kv), h.klen, end)
 	}
-	return kv[h.klen : h.klen+h.vlen], cb, nil
+	return kv[h.klen:end], cb, nil
 }
 
 // getUnlockCallback will returns a function which unlock the logfile if the logfile is mmaped.
