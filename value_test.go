@@ -1605,3 +1605,42 @@ func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 
 	require.Len(t, deleted, cycles, "each cycle must have deleted a distinct key")
 }
+
+// Regression test for #2384: dropAll resets filesMap/maxFid and creates a
+// fresh active 000001.vlog, but must also clear any pending
+// filesToBeDeleted entries. Otherwise, when a pre-existing iterator
+// closes, decrIteratorCount resolves the stale fid against the new
+// filesMap and deletes the new active file.
+func TestDropAllClearsFilesToBeDeleted(t *testing.T) {
+	dir := t.TempDir()
+	opt := DefaultOptions(dir).WithValueThreshold(1).WithLogger(nil)
+	db, err := Open(opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	// Simulate an active iterator and a pending GC deletion for fid=1
+	// (the state set by valueLog.rewrite when iteratorCount() > 0).
+	db.vlog.incrIteratorCount()
+	db.vlog.filesLock.Lock()
+	db.vlog.filesToBeDeleted = append(db.vlog.filesToBeDeleted, 1)
+	db.vlog.filesLock.Unlock()
+
+	// DropAll deletes old vlog files, resets maxFid=0, and creates a
+	// new active fid=1.
+	require.NoError(t, db.DropAll())
+
+	activePath := vlogFilePath(dir, 1)
+	_, err = os.Stat(activePath)
+	require.NoError(t, err, "active vlog file should exist after DropAll")
+
+	// Pre-existing iterator closes and drops iterator count to 0.
+	require.NoError(t, db.vlog.decrIteratorCount())
+
+	db.vlog.filesLock.RLock()
+	_, inMap := db.vlog.filesMap[1]
+	db.vlog.filesLock.RUnlock()
+	_, statErr := os.Stat(activePath)
+
+	require.True(t, inMap, "active vlog file fid=1 must remain in filesMap after DropAll")
+	require.NoError(t, statErr, "active vlog file fid=1 must remain on disk after DropAll")
+}

@@ -441,6 +441,11 @@ func (vlog *valueLog) dropAll() (int, error) {
 			count++
 		}
 		vlog.filesMap = make(map[uint32]*logFile)
+		// Clear any pending deferred deletions: their fids refer to the
+		// files just deleted above, and maxFid is about to be reset, so a
+		// stale entry would otherwise resolve against the newly created
+		// active file (fid 1) when an old iterator closes.
+		vlog.filesToBeDeleted = nil
 		vlog.maxFid = 0
 		return nil
 	}
