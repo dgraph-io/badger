@@ -6,8 +6,11 @@
 package badger
 
 import (
+	"encoding/binary"
+	"io"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -146,4 +149,63 @@ func TestKeyRegistryInMemory(t *testing.T) {
 	require.Equal(t, 2, len(kr.dataKeys))
 	require.NoError(t, err)
 	require.NoError(t, kr.Close())
+}
+
+func TestKeyRegistryRejectsTruncatedRecord(t *testing.T) {
+	newRegistry := func(t *testing.T, dir string) KeyRegistryOptions {
+		t.Helper()
+		encryptionKey := make([]byte, 16)
+		_, err := rand.Read(encryptionKey)
+		require.NoError(t, err)
+		return getRegistryTestOptions(dir, encryptionKey)
+	}
+	prepare := func(t *testing.T) (string, KeyRegistryOptions) {
+		t.Helper()
+		dir := t.TempDir()
+		opt := newRegistry(t, dir)
+		kr, err := OpenKeyRegistry(opt)
+		require.NoError(t, err)
+		_, err = kr.LatestDataKey()
+		require.NoError(t, err)
+		require.NoError(t, kr.Close())
+		return filepath.Join(dir, KeyRegistryFileName), opt
+	}
+	appendRaw := func(t *testing.T, path string, data []byte) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0644)
+		require.NoError(t, err)
+		_, err = f.Write(data)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+
+	t.Run("partial header", func(t *testing.T) {
+		path, opt := prepare(t)
+		appendRaw(t, path, []byte{0, 0, 0})
+		_, err := OpenKeyRegistry(opt)
+		require.Error(t, err)
+		require.ErrorContains(t, err, io.ErrUnexpectedEOF.Error())
+	})
+
+	t.Run("header without payload", func(t *testing.T) {
+		path, opt := prepare(t)
+		var hdr [8]byte
+		binary.BigEndian.PutUint32(hdr[0:4], 64)
+		binary.BigEndian.PutUint32(hdr[4:8], 1)
+		appendRaw(t, path, hdr[:])
+		_, err := OpenKeyRegistry(opt)
+		require.Error(t, err)
+		require.ErrorContains(t, err, io.ErrUnexpectedEOF.Error())
+	})
+
+	t.Run("partial payload", func(t *testing.T) {
+		path, opt := prepare(t)
+		var hdr [8]byte
+		binary.BigEndian.PutUint32(hdr[0:4], 64)
+		binary.BigEndian.PutUint32(hdr[4:8], 1)
+		appendRaw(t, path, append(hdr[:], 1, 2, 3))
+		_, err := OpenKeyRegistry(opt)
+		require.Error(t, err)
+		require.ErrorContains(t, err, io.ErrUnexpectedEOF.Error())
+	})
 }
