@@ -2736,33 +2736,67 @@ func TestCloseDBWhileReading(t *testing.T) {
 	wg.Wait()
 }
 
-// TestRaceSendToWriteChOnClose ensures that concurrent Commit calls do not
-// race with DB.Close. Before the fix, a sender could pass the blockWrites
-// check in sendToWriteCh while close() simultaneously closed writeCh,
-// causing a "send on closed channel" panic or a data race.
+// TestRaceSendToWriteChOnClose parks a sender at the sync point in
+// sendToWriteCh (after the blockWrites check, just before the writeCh send) and
+// runs DB.Close while the sender is parked. Before the fix, Close could close
+// writeCh while the sender was about to send on it, causing a "send on closed
+// channel" panic.
 func TestRaceSendToWriteChOnClose(t *testing.T) {
+	defer func() {
+		testHookSendToWriteCh = nil
+		testHookAfterWritesStop = nil
+	}()
+
 	for i := 0; i < 50; i++ {
-		dir := t.TempDir()
-		db, err := Open(DefaultOptions(dir))
+		db, err := Open(DefaultOptions(t.TempDir()))
 		if err != nil {
 			t.Fatal(err)
+		}
+
+		// parked signals that the sender has reached the sync point; release
+		// lets it proceed past the hook.
+		parked := make(chan struct{}, 1)
+		writesStopped := make(chan struct{})
+		release := make(chan struct{})
+		testHookSendToWriteCh = func() {
+			select {
+			case parked <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		testHookAfterWritesStop = func() {
+			close(writesStopped)
 		}
 
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for {
-				if err := db.Update(func(txn *Txn) error {
-					return txn.Set([]byte("key"), []byte("val"))
-				}); err != nil {
-					return // ErrBlockedWrites or DB closed
-				}
-			}
+			// The write returns ErrBlockedWrites (or succeeds) depending on
+			// ordering; this test only asserts that it does not panic.
+			_ = db.Update(func(txn *Txn) error {
+				return txn.Set([]byte("key"), []byte("val"))
+			})
 		}()
 
-		time.Sleep(time.Microsecond)
-		db.Close()
+		// Wait for the sender to park, then start Close() while it is parked.
+		<-parked
+
+		closeDone := make(chan struct{})
+		go func() {
+			db.Close()
+			close(closeDone)
+		}()
+
+		// Wait until Close() has shut down doWrites, then release the sender.
+		// On the fixed code Close() now blocks in drainWriteCh until the sender
+		// sends; on the broken code it closes writeCh immediately and the
+		// released sender panics with "send on closed channel".
+		<-writesStopped
+		close(release)
+
 		wg.Wait()
+		<-closeDone
 	}
 }
