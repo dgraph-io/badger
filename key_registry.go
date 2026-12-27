@@ -162,23 +162,25 @@ func validRegistry(fp *os.File, encryptionKey []byte) error {
 
 func (kri *keyRegistryIterator) next() (*pb.DataKey, error) {
 	var err error
-	// Read crc buf and data length.
-	if _, err = kri.fp.Read(kri.lenCrcBuf[:]); err != nil {
-		// EOF means end of the iteration.
+	// Read crc buf and data length. Use io.ReadFull so that a partial header
+	// is reported as unexpected EOF rather than a clean end of the iteration.
+	if _, err = io.ReadFull(kri.fp, kri.lenCrcBuf[:]); err != nil {
+		// A clean EOF at a record boundary means end of the iteration. Partial
+		// reads (io.ErrUnexpectedEOF) are corruption and must not be ignored.
 		if err != io.EOF {
 			return nil, y.Wrapf(err, "While reading crc in keyRegistryIterator.next")
 		}
 		return nil, err
 	}
 	l := int64(binary.BigEndian.Uint32(kri.lenCrcBuf[0:4]))
-	// Read protobuf data.
+	// Read protobuf data. The header was already consumed, so any EOF here
+	// means the record is truncated.
 	data := make([]byte, l)
-	if _, err = kri.fp.Read(data); err != nil {
-		// EOF means end of the iteration.
-		if err != io.EOF {
-			return nil, y.Wrapf(err, "While reading protobuf in keyRegistryIterator.next")
+	if _, err = io.ReadFull(kri.fp, data); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
 		}
-		return nil, err
+		return nil, y.Wrapf(err, "While reading protobuf in keyRegistryIterator.next")
 	}
 	// Check checksum.
 	if crc32.Checksum(data, y.CastagnoliCrcTable) != binary.BigEndian.Uint32(kri.lenCrcBuf[4:]) {
