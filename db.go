@@ -115,6 +115,7 @@ type DB struct {
 	blockWrites atomic.Int32
 	isClosed    atomic.Uint32
 
+	writeChInFlight atomic.Int32
 	// gcActive is set while a vlog GC rewrite (scan + write-back) is in flight,
 	// and gcDiscardTs records the DB's max version captured at its start. While
 	// active, last-level compaction clamps its discard threshold to gcDiscardTs
@@ -581,6 +582,14 @@ func (db *DB) close() (err error) {
 	// Stop writes next.
 	db.closers.writes.SignalAndWait()
 
+	if testHookAfterWritesStop != nil {
+		testHookAfterWritesStop()
+	}
+
+	// Drain pending requests and wait for in-flight senders to resolve
+	// before closing writeCh, so no goroutine sends on a closed channel.
+	db.drainWriteCh()
+
 	// Don't accept any more write.
 	close(db.writeCh)
 
@@ -913,8 +922,25 @@ func (db *DB) writeRequests(reqs []*request) error {
 	return nil
 }
 
+// testHookSendToWriteCh, when non-nil, is invoked by sendToWriteCh after it has
+// passed the blockWrites check and immediately before it sends on writeCh.
+// Tests use it to park a sender at that point and deterministically race it
+// against DB.Close. It is nil in production.
+var testHookSendToWriteCh func()
+
+// testHookAfterWritesStop, when non-nil, is invoked by close() after the writes
+// closer has been signaled and doWrites has exited, just before pending
+// requests are drained and writeCh is closed. Tests use it to release a parked
+// sender at the exact point where a broken close() would close writeCh under it.
+var testHookAfterWritesStop func()
+
 func (db *DB) sendToWriteCh(entries []*Entry) (*request, error) {
+	// Increment the in-flight counter so close() knows a sender is inside this
+	// function and will not close writeCh until we bail out or succeed.
+	db.writeChInFlight.Add(1)
+
 	if db.blockWrites.Load() == 1 {
+		db.writeChInFlight.Add(-1)
 		return nil, ErrBlockedWrites
 	}
 	var count, size int64
@@ -924,6 +950,7 @@ func (db *DB) sendToWriteCh(entries []*Entry) (*request, error) {
 	}
 	y.NumBytesWrittenUserAdd(db.opt.MetricsEnabled, size)
 	if count >= db.opt.maxBatchCount || size >= db.opt.maxBatchSize {
+		db.writeChInFlight.Add(-1)
 		return nil, ErrTxnTooBig
 	}
 
@@ -933,11 +960,51 @@ func (db *DB) sendToWriteCh(entries []*Entry) (*request, error) {
 	req.reset()
 	req.Entries = entries
 	req.Wg.Add(1)
-	req.IncrRef()     // for db write
-	db.writeCh <- req // Handled in doWrites.
-	y.NumPutsAdd(db.opt.MetricsEnabled, int64(len(entries)))
+	req.IncrRef() // for db write
 
+	// The writeChInFlight counter is what makes this send safe during close():
+	// close() sets blockWrites=1 before draining, then drainWriteCh() waits for
+	// writeChInFlight to reach zero before close(writeCh). A sender that got
+	// past the blockWrites check above is therefore guaranteed to finish its
+	// send before the channel is closed.
+	if testHookSendToWriteCh != nil {
+		testHookSendToWriteCh()
+	}
+	db.writeCh <- req
+
+	y.NumPutsAdd(db.opt.MetricsEnabled, int64(len(entries)))
+	db.writeChInFlight.Add(-1)
 	return req, nil
+}
+
+// drainWriteCh drains and rejects all pending requests from writeCh with
+// ErrBlockedWrites. It also waits for in-flight senders to resolve before
+// returning, so close() can safely close writeCh afterwards.
+func (db *DB) drainWriteCh() {
+	for {
+		select {
+		case req := <-db.writeCh:
+			req.Err = ErrBlockedWrites
+			req.Wg.Done()
+		default:
+			if db.writeChInFlight.Load() == 0 {
+				// No sender is in flight and blockWrites prevents new ones, so
+				// every send that can ever happen has already completed. A sender
+				// may have landed a buffered send after the select above observed
+				// an empty buffer but before Load() observed zero, so do one final
+				// drain of the buffer before returning.
+				for {
+					select {
+					case req := <-db.writeCh:
+						req.Err = ErrBlockedWrites
+						req.Wg.Done()
+					default:
+						return
+					}
+				}
+			}
+		}
+	}
 }
 
 func (db *DB) doWrites(lc *z.Closer) {
