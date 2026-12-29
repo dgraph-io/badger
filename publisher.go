@@ -19,6 +19,7 @@ type subscriber struct {
 	id        uint64
 	matches   []pb.Match
 	sendCh    chan *pb.KVList
+	doneCh    chan struct{}
 	subCloser *z.Closer
 	// this will be atomic pointer which will be used to
 	// track whether the subscriber is active or not
@@ -69,12 +70,14 @@ func (p *publisher) listenForUpdates(c *z.Closer) {
 }
 
 func (p *publisher) publishUpdates(reqs requests) {
+	defer reqs.DecrRef()
+
+	type delivery struct {
+		sub subscriber
+		kvs *pb.KVList
+	}
+
 	p.Lock()
-	defer func() {
-		p.Unlock()
-		// Release all the request.
-		reqs.DecrRef()
-	}()
 	batchedUpdates := make(map[uint64]*pb.KVList)
 	for _, req := range reqs {
 		for _, e := range req.Entries {
@@ -99,9 +102,21 @@ func (p *publisher) publishUpdates(reqs requests) {
 		}
 	}
 
+	deliveries := make([]delivery, 0, len(batchedUpdates))
 	for id, kvs := range batchedUpdates {
-		if p.subscribers[id].active.Load() == 1 {
-			p.subscribers[id].sendCh <- kvs
+		if sub, ok := p.subscribers[id]; ok && sub.active.Load() == 1 {
+			deliveries = append(deliveries, delivery{sub: sub, kvs: kvs})
+		}
+	}
+	p.Unlock()
+
+	for _, d := range deliveries {
+		if d.sub.active.Load() != 1 {
+			continue
+		}
+		select {
+		case d.sub.sendCh <- d.kvs:
+		case <-d.sub.doneCh:
 		}
 	}
 }
@@ -117,30 +132,43 @@ func (p *publisher) newSubscriber(c *z.Closer, matches []pb.Match) (subscriber, 
 		id:        id,
 		matches:   matches,
 		sendCh:    ch,
+		doneCh:    make(chan struct{}),
 		subCloser: c,
 		active:    new(atomic.Uint64),
 	}
 	s.active.Store(1)
 
-	p.subscribers[id] = s
+	added := 0
 	for _, m := range matches {
 		if err := p.indexer.AddMatch(m, id); err != nil {
+			for _, m := range matches[:added] {
+				_ = p.indexer.DeleteMatch(m, id)
+			}
 			return subscriber{}, err
 		}
+		added++
 	}
+	p.subscribers[id] = s
 	return s, nil
 }
 
 // cleanSubscribers stops all the subscribers. Ideally, It should be called while closing DB.
 func (p *publisher) cleanSubscribers() {
 	p.Lock()
-	defer p.Unlock()
+	closers := make([]*z.Closer, 0, len(p.subscribers))
 	for id, s := range p.subscribers {
 		for _, m := range s.matches {
 			_ = p.indexer.DeleteMatch(m, id)
 		}
 		delete(p.subscribers, id)
-		s.subCloser.SignalAndWait()
+		s.active.Store(0)
+		close(s.doneCh)
+		closers = append(closers, s.subCloser)
+	}
+	p.Unlock()
+
+	for _, closer := range closers {
+		closer.SignalAndWait()
 	}
 }
 
@@ -151,8 +179,10 @@ func (p *publisher) deleteSubscriber(id uint64) {
 		for _, m := range s.matches {
 			_ = p.indexer.DeleteMatch(m, id)
 		}
+		delete(p.subscribers, id)
+		s.active.Store(0)
+		close(s.doneCh)
 	}
-	delete(p.subscribers, id)
 }
 
 func (p *publisher) sendUpdates(reqs requests) {
