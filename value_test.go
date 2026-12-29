@@ -13,8 +13,10 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1158,6 +1160,54 @@ func TestSafeEntry(t *testing.T) {
 	require.Equal(t, e.meta, ne.meta, "meta mismatch")
 	require.Equal(t, e.UserMeta, ne.UserMeta, "usermeta mismatch")
 	require.Equal(t, e.ExpiresAt, ne.ExpiresAt, "expiresAt mismatch")
+}
+
+func TestSafeReadEntryRejectsBadLengths(t *testing.T) {
+	encode := func(klen, vlen uint32) []byte {
+		h := header{klen: klen, vlen: vlen}
+		var b [maxHeaderSize]byte
+		n := h.Encode(b[:])
+		return append(b[:n], make([]byte, 7)...)
+	}
+	_, err := (&safeRead{lf: &logFile{}}).Entry(bytes.NewReader(encode(16, math.MaxUint32-8)))
+	require.ErrorIs(t, err, errTruncate)
+
+	lf := &logFile{}
+	lf.size.Store(32)
+	_, err = (&safeRead{lf: lf}).Entry(bytes.NewReader(encode(16, 64)))
+	require.ErrorIs(t, err, errTruncate)
+}
+
+func TestOpenRejectsOverflowingVlogHeader(t *testing.T) {
+	dir := t.TempDir()
+	opts := DefaultOptions(dir).WithLogger(nil)
+	db, err := Open(opts)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(txn *Txn) error { return txn.Set([]byte("k"), []byte("v")) }))
+	require.NoError(t, db.Close())
+
+	var path string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".vlog") {
+			path = filepath.Join(dir, e.Name())
+		}
+	}
+	require.NotEmpty(t, path)
+
+	var h header
+	h.klen, h.vlen = 16, math.MaxUint32-8
+	var b [maxHeaderSize]byte
+	n := h.Encode(b[:])
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt(append(b[:n], make([]byte, 7)...), vlogHeaderSize)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	db2, err := Open(opts)
+	require.NoError(t, err)
+	require.NoError(t, db2.Close())
 }
 
 func TestValueEntryChecksum(t *testing.T) {

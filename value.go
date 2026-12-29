@@ -116,19 +116,21 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	if h.klen > uint32(1<<16) { // Key length must be below uint16.
 		return nil, errTruncate
 	}
-	kl := int(h.klen)
-	if cap(r.k) < kl {
-		r.k = make([]byte, 2*kl)
+	totalLen := uint64(h.klen) + uint64(h.vlen)
+	if totalLen > uint64(math.MaxUint32) {
+		return nil, errTruncate
 	}
-	vl := int(h.vlen)
-	if cap(r.v) < vl {
-		r.v = make([]byte, 2*vl)
+	if r.lf != nil {
+		if fsize := uint64(r.lf.size.Load()); fsize > 0 &&
+			uint64(r.recordOffset)+uint64(hlen)+totalLen+crc32.Size > fsize {
+			return nil, errTruncate
+		}
 	}
 
 	e := &Entry{}
 	e.offset = r.recordOffset
 	e.hlen = hlen
-	buf := make([]byte, h.klen+h.vlen)
+	buf := make([]byte, totalLen)
 	if _, err := io.ReadFull(tee, buf[:]); err != nil {
 		if err == io.EOF {
 			err = errTruncate
