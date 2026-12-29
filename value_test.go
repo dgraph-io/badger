@@ -534,7 +534,6 @@ func TestPersistLFDiscardStats(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	waitForMessage(tChan, endVLogInitMsg, 1, 60, t)
-	db.vlog.discardStats.Lock()
 	statsMap := make(map[uint64]uint64)
 	db.vlog.discardStats.Iterate(func(fid, val uint64) {
 		statsMap[fid] = val
@@ -542,7 +541,6 @@ func TestPersistLFDiscardStats(t *testing.T) {
 	require.Truef(t, reflect.DeepEqual(capturedDiscardStats, statsMap),
 		"Discard maps are not equal. On Close: %+v, After Reopen: %+v",
 		capturedDiscardStats, statsMap)
-	db.vlog.discardStats.Unlock()
 }
 
 func TestValueChecksums(t *testing.T) {
