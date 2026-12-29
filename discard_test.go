@@ -66,7 +66,6 @@ func TestReloadDiscardStats(t *testing.T) {
 	require.Equal(t, 1, int(ds2.Update(uint32(2), 0)))
 }
 
-
 func TestDiscardStats_ConcurrentRace(t *testing.T) {
 	dir, err := os.MkdirTemp("", "badger-test")
 	require.NoError(t, err)
@@ -101,4 +100,3 @@ func TestDiscardStats_ConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
-

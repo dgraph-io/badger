@@ -145,7 +145,6 @@ func (lf *discardStats) Iterate(f func(fid, stats uint64)) {
 
 // MaxDiscard returns the file id with maximum discard bytes.
 func (lf *discardStats) MaxDiscard() (uint32, int64) {
-
 	var maxFid, maxVal uint64
 	lf.Iterate(func(fid, val uint64) {
 		if maxVal < val {
