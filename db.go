@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -115,15 +116,9 @@ type DB struct {
 	blockWrites atomic.Int32
 	isClosed    atomic.Uint32
 
-	// gcActive is set while a vlog GC rewrite (scan + write-back) is in flight,
-	// and gcDiscardTs records the DB's max version captured at its start. While
-	// active, last-level compaction clamps its discard threshold to gcDiscardTs
-	// (see levelsController.subcompact) so it will not purge any version newer than
-	// the rewrite's start — in particular a tombstone for a key the rewrite is
-	// about to write back. That tombstone survives to shadow the write-back, so a
-	// key deleted mid-GC is not resurrected (#2286). Released when GC finishes.
-	gcActive    atomic.Bool
-	gcDiscardTs atomic.Uint64
+	// gcMu is held by a vlog GC rewrite, which puts old versions back on top of the LSM tree.
+	// Compactions only TryRLock it: without it, they run but discard nothing (#2286).
+	gcMu sync.RWMutex
 
 	orc              *oracle
 	bannedNamespaces *lockedKeys
@@ -594,8 +589,12 @@ func (db *DB) close() (err error) {
 	// offset problem: as we push into memtable, we update value offsets there.
 	if db.mt != nil {
 		if db.mt.sl.Empty() {
-			// Remove the memtable if empty.
-			db.mt.DecrRef()
+			// Remove the memtable if empty. Compactions still run and may look at it.
+			db.lock.Lock()
+			mt := db.mt
+			db.mt = nil
+			db.lock.Unlock()
+			mt.DecrRef()
 		} else {
 			db.opt.Debugf("Flushing memtable")
 			for {
@@ -752,8 +751,8 @@ func (db *DB) getMemTables() ([]*memTable, func()) {
 
 	var tables []*memTable
 
-	// Mutable memtable does not exist in read-only mode.
-	if !db.opt.ReadOnly {
+	// Mutable memtable does not exist in read-only mode, and while the DB closes.
+	if !db.opt.ReadOnly && db.mt != nil {
 		// Get mutable memtable.
 		tables = append(tables, db.mt)
 		db.mt.IncrRef()
@@ -770,6 +769,21 @@ func (db *DB) getMemTables() ([]*memTable, func()) {
 			tbl.DecrRef()
 		}
 	}
+}
+
+// memTablesMayHave checks if a memtable has the key, at its version or an older one. It is for
+// compactions: they must not wait for db.lock, as DropPrefix holds it while it waits for them.
+func (db *DB) memTablesMayHave(key []byte) bool {
+	if !db.lock.TryRLock() {
+		return true
+	}
+	defer db.lock.RUnlock()
+
+	has := func(mt *memTable) bool {
+		vs := mt.sl.Get(key)
+		return vs.Meta != 0 || vs.Value != nil
+	}
+	return db.mt != nil && has(db.mt) || slices.ContainsFunc(db.imm, has)
 }
 
 // get returns the value in memtable or disk for given key.
@@ -790,13 +804,29 @@ func (db *DB) get(key []byte) (y.ValueStruct, error) {
 	if db.IsClosed() {
 		return y.ValueStruct{}, ErrDBClosed
 	}
+	y.NumGetsAdd(db.opt.MetricsEnabled, 1)
+	for {
+		discards := db.lc.discards.Load()
+		vs, err := db.getOnce(key)
+		// We read one level after the other. An old version that we found may have moved down meanwhile,
+		// and been dropped with its delete marker before we got to that one. So, look again.
+		if err == nil && discards != db.lc.discards.Load() {
+			continue
+		}
+		if len(vs.Value) > 0 {
+			y.NumGetsWithResultsAdd(db.opt.MetricsEnabled, 1)
+		}
+		return vs, err
+	}
+}
+
+func (db *DB) getOnce(key []byte) (y.ValueStruct, error) {
 	tables, decr := db.getMemTables() // Lock should be released.
 	defer decr()
 
 	var maxVs y.ValueStruct
 	version := y.ParseTs(key)
 
-	y.NumGetsAdd(db.opt.MetricsEnabled, 1)
 	for i := 0; i < len(tables); i++ {
 		vs := tables[i].sl.Get(key)
 		y.NumMemtableGetsAdd(db.opt.MetricsEnabled, 1)
@@ -805,7 +835,6 @@ func (db *DB) get(key []byte) (y.ValueStruct, error) {
 		}
 		// Found the required version of the key, return immediately.
 		if vs.Version == version {
-			y.NumGetsWithResultsAdd(db.opt.MetricsEnabled, 1)
 			return vs, nil
 		}
 		if maxVs.Version < vs.Version {

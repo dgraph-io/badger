@@ -196,6 +196,14 @@ func (itr *Iterator) Valid() bool {
 	return itr.err == nil
 }
 
+// Error returns the error that stopped the iterator, or nil if it is valid or at the end.
+func (itr *Iterator) Error() error {
+	if itr.err == io.EOF {
+		return nil
+	}
+	return itr.err
+}
+
 func (itr *Iterator) useCache() bool {
 	return itr.opt&NOCACHE == 0
 }

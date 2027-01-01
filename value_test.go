@@ -954,9 +954,9 @@ func TestValueGCRewriteSkipsLSMGetOnlyForExpiredEntriesInMixedVlogFile(t *testin
 	kv.vlog.filesLock.RUnlock()
 
 	// Live entries require exactly one LSM lookup during rewrite (the Phase 1
-	// liveness scan). The GC write-back race is guarded by clamping compaction's
-	// discard threshold during the rewrite (see subcompact), not by a second
-	// re-read, so no extra gets are incurred. Expired entries still require none.
+	// liveness scan). The GC write-back race is guarded by gcMu, which keeps
+	// compactions from discarding during the rewrite, not by a second re-read, so
+	// no extra gets are incurred. Expired entries still require none.
 	clearAllMetrics()
 	require.NoError(t, kv.vlog.rewrite(lf))
 
@@ -1470,9 +1470,8 @@ func TestVlogGCRaceDeletedKeyReappearsReal(t *testing.T) {
 
 // TestVlogGCRaceDeletedKeyReappearsMultiCycle runs several GC rewrites
 // back-to-back on the same DB, deleting a different key during each one. It
-// guards the cross-cycle correctness of the discardTs clamp: that gcActive is
-// re-set and released every cycle, that a fresh gcDiscardTs is pinned each time,
-// and that no key deleted in any cycle ever reappears in a later one.
+// guards that gcMu is held during every rewrite and released after it, and that no
+// key deleted in any cycle ever reappears in a later one.
 func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 	dir, err := os.MkdirTemp("", "badger-vlog-gc-multicycle")
 	require.NoError(t, err)
@@ -1505,7 +1504,6 @@ func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 
 	db = openDB(false)
 	defer func() { require.NoError(t, db.Close()) }()
-	require.False(t, db.gcActive.Load(), "gcActive must be false before any GC")
 
 	deleted := map[string]bool{}
 
@@ -1549,10 +1547,8 @@ func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 		require.NotNil(t, lf, "cycle %d: a data vlog file with an undeleted key must exist", c)
 
 		delTs := uint64(1000 + c*100)
-		var pinned uint64
 		db.vlogGCPauseHook = func() {
-			require.True(t, db.gcActive.Load(), "cycle %d: gcActive must be true during rewrite", c)
-			pinned = db.gcDiscardTs.Load()
+			require.False(t, db.gcMu.TryRLock(), "cycle %d: gcMu must be held during rewrite", c)
 
 			// Real delete through the write path.
 			dtxn := db.NewTransactionAt(delTs, true)
@@ -1561,8 +1557,8 @@ func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 			db.SetDiscardTs(delTs + 50)
 
 			// Real purge: flush the tombstone to L0, then compact L0→L6 (Lmax).
-			// The clamp keeps the tombstone (version delTs >= gcDiscardTs); without
-			// the fix it would be dropped here together with the value.
+			// The rewrite holds gcMu, which keeps the tombstone; without the fix it
+			// would be dropped here together with the value.
 			db.lock.Lock()
 			oldMt := db.mt
 			nmt, err := db.newMemTable()
@@ -1586,10 +1582,8 @@ func TestVlogGCRaceDeletedKeyReappearsMultiCycle(t *testing.T) {
 
 		require.NoError(t, db.vlog.rewrite(lf))
 
-		require.False(t, db.gcActive.Load(), "cycle %d: gcActive must reset to false after rewrite", c)
-		require.NotZero(t, pinned, "cycle %d: gcDiscardTs must be pinned during the rewrite", c)
-		require.GreaterOrEqual(t, delTs, pinned,
-			"cycle %d: delete ts must be >= the pinned discard ts for the clamp to protect it", c)
+		require.True(t, db.gcMu.TryRLock(), "cycle %d: gcMu must be free after rewrite", c)
+		db.gcMu.RUnlock()
 
 		deleted[string(fileKey)] = true
 

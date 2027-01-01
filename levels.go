@@ -33,6 +33,8 @@ import (
 type levelsController struct {
 	nextFileID atomic.Uint64
 	l0stallsMs atomic.Int64
+	// discards counts the compactions that may have dropped versions. See DB.get.
+	discards atomic.Uint64
 
 	// The following are initialized once and const.
 	levels []*levelHandler
@@ -681,6 +683,22 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 	return false
 }
 
+// olderAbove checks if an older version of a key could be found once cd drops its delete marker or
+// expired version. Vlog GC writes old versions to the memtable, and L0->L0 doesn't take all tables.
+func (s *levelsController) olderAbove(marker []byte, cd compactDef) bool {
+	if s.kv.memTablesMayHave(marker) {
+		return true
+	}
+	hash := y.Hash(y.ParseKey(marker))
+	// Other compactions move entries down meanwhile, so go from top to bottom, and through all levels.
+	for _, l := range s.levels {
+		if l.hasOlderAbove(marker, hash, cd) {
+			return true
+		}
+	}
+	return false
+}
+
 // subcompact runs a single sub-compaction, iterating over the specified key-range only.
 //
 // We use splits to do a single compaction concurrently. If we have >= 3 tables
@@ -700,18 +718,8 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 	// that would affect the snapshot view guarantee provided by transactions.
 	discardTs := s.kv.orc.discardAtOrBelow()
 
-	// While a vlog GC rewrite is in flight, do not discard any version newer than
-	// the rewrite's start (gcDiscardTs is the DB's max committed version captured
-	// then). The rewrite may write a scanned value back, and a tombstone deleting
-	// that key — necessarily committed after the rewrite started, so with a version
-	// greater than gcDiscardTs — must survive to shadow the write-back; otherwise
-	// the deleted key reappears (#2286). The clamp is released when the rewrite
-	// finishes. Lowering discardTs only ever keeps more versions, so it is always
-	// safe; it costs deferred reclamation during a rewrite, nothing more.
-	if s.kv.gcActive.Load() {
-		if gcMax := s.kv.gcDiscardTs.Load(); gcMax > 0 && gcMax < discardTs {
-			discardTs = gcMax
-		}
+	if !cd.mayDiscard {
+		discardTs = 0
 	}
 
 	// Try to collect stats so that we can inform value log about GC. That would help us find which
@@ -841,10 +849,11 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 					case !isExpired && lastValidVersion:
 						// Add this key. We have set skipKey, so the following key versions
 						// would be skipped.
-					case hasOverlap:
-						// If this key range has overlap with lower levels, then keep the deletion
-						// marker with the latest version, discarding the rest. We have set skipKey,
-						// so the following key versions would be skipped.
+					case hasOverlap || s.olderAbove(it.Key(), cd):
+						// If this key range has overlap with lower levels, or an older version is
+						// above, then keep the deletion marker with the latest version, discarding
+						// the rest. We have set skipKey, so the following key versions would be
+						// skipped.
 					default:
 						// If no overlap, we can skip all the versions, by continuing here.
 						numSkips++
@@ -1109,6 +1118,9 @@ type compactDef struct {
 	thisSize int64
 
 	dropPrefixes [][]byte
+
+	// mayDiscard is false if a vlog GC rewrite was running when the compaction began.
+	mayDiscard bool
 }
 
 // addSplits can allow us to run multiple sub-compactions in parallel across the split key ranges.
@@ -1482,6 +1494,11 @@ func (s *levelsController) fillTables(cd *compactDef) bool {
 }
 
 func (s *levelsController) runCompactDef(id, l int, cd compactDef) (err error) {
+	// Hold gcMu until the new tables are in place.
+	if cd.mayDiscard = s.kv.gcMu.TryRLock(); cd.mayDiscard {
+		defer s.kv.gcMu.RUnlock()
+	}
+
 	if len(cd.t.fileSz) == 0 {
 		return errors.New("Filesizes cannot be zero. Targets are not set")
 	}
@@ -1543,6 +1560,11 @@ func (s *levelsController) runCompactDef(id, l int, cd compactDef) (err error) {
 		sizeNewTables = getSizes(newTables)
 		sizeOldTables = getSizes(cd.bot) + getSizes(cd.top)
 		y.NumBytesCompactionWrittenAdd(s.kv.opt.MetricsEnabled, nextLevel.strLevel, sizeNewTables)
+	}
+
+	if cd.mayDiscard {
+		// Before the new tables are in place, so that a read which misses a dropped marker notices.
+		s.discards.Add(1)
 	}
 
 	// See comment earlier in this function about the ordering of these ops, and the order in which
@@ -1748,9 +1770,6 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 		if maxVs.Version < vs.Version {
 			maxVs = vs
 		}
-	}
-	if len(maxVs.Value) > 0 {
-		y.NumGetsWithResultsAdd(s.kv.opt.MetricsEnabled, 1)
 	}
 	return maxVs, nil
 }
