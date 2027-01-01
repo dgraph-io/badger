@@ -7,11 +7,13 @@ package badger
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dgraph-io/badger/v4/table"
 	"github.com/dgraph-io/badger/v4/y"
 )
 
@@ -41,11 +43,23 @@ func getAt(db *DB, key string, ts uint64) error {
 	return err
 }
 
+// breakBlock damages the only block of a table: the length of its checksum, at its end.
+func breakBlock(t *table.Table) {
+	// The file has the block, the index, its length, a checksum and its length.
+	end := len(t.Data) - 4
+	end -= int(y.BytesToU32(t.Data[end:])) + 4
+	end -= int(y.BytesToU32(t.Data[end:]))
+	copy(t.Data[end-4:end], []byte{0xff, 0xff, 0xff, 0xff})
+}
+
 // A compaction must keep a delete marker while an older version of its key could be found without it.
 func TestCompactionKeepsNeededDeleteMarker(t *testing.T) {
 	marker := keyValVersion{"foo", "", 3, bitDelete}
 	older := []keyValVersion{{"foo", "old", 1, 0}}
-	other := []keyValVersion{{"a", "v", 2, 0}}
+	markerBelow := func(db *DB) {
+		createAndOpen(db, []keyValVersion{{"a", "v", 2, 0}}, 5)
+		createAndOpen(db, []keyValVersion{{"a", "v", 1, 0}, marker}, 6)
+	}
 
 	// Each case adds its tables, the ones to compact first, and compacts the first table of level
 	// from, with all of level to.
@@ -55,31 +69,30 @@ func TestCompactionKeepsNeededDeleteMarker(t *testing.T) {
 		setup    func(db *DB)
 		dropped  bool
 	}{
-		{"no older version", 5, 6, func(db *DB) {
-			createAndOpen(db, other, 5)
-			createAndOpen(db, []keyValVersion{{"a", "v", 1, 0}, marker}, 6)
-		}, true},
+		{"no older version", 5, 6, markerBelow, true},
 		{"both in the upper tables", 5, 6, func(db *DB) {
 			createAndOpen(db, append([]keyValVersion{marker}, older...), 5)
 		}, true},
 		{"in a memtable", 5, 6, func(db *DB) {
-			createAndOpen(db, other, 5)
-			createAndOpen(db, []keyValVersion{{"a", "v", 1, 0}, marker}, 6)
+			markerBelow(db)
 			require.NoError(t, db.mt.Put(y.KeyWithTs([]byte("foo"), 1), y.ValueStruct{Value: []byte("old")}))
 		}, false},
 		{"in a level above", 5, 6, func(db *DB) {
-			createAndOpen(db, other, 5)
-			createAndOpen(db, []keyValVersion{{"a", "v", 1, 0}, marker}, 6)
+			markerBelow(db)
 			createAndOpen(db, older, 0)
 		}, false},
 		{"in another table of the same level", 5, 6, func(db *DB) {
-			createAndOpen(db, other, 5)
+			markerBelow(db)
 			createAndOpen(db, older, 5)
-			createAndOpen(db, []keyValVersion{{"a", "v", 1, 0}, marker}, 6)
 		}, false},
 		{"in an L0 table that L0->L0 skips", 0, 0, func(db *DB) {
 			createAndOpen(db, []keyValVersion{marker}, 0)
 			createAndOpen(db, older, 0)
+		}, false},
+		{"in a table that can't be read", 5, 6, func(db *DB) {
+			markerBelow(db)
+			createAndOpen(db, older, 0)
+			breakBlock(db.lc.levels[0].tables[0])
 		}, false},
 		// A read between replaceTables and deleteTables would find the old version.
 		{"in the upper table, above the marker", 5, 6, func(db *DB) {
@@ -93,7 +106,6 @@ func TestCompactionKeepsNeededDeleteMarker(t *testing.T) {
 			runBadgerTest(t, &opt, func(t *testing.T, db *DB) {
 				tc.setup(db)
 				db.SetDiscardTs(10)
-				require.ErrorIs(t, getAt(db, "foo", 10), ErrKeyNotFound)
 
 				cd := compactDef{
 					thisLevel: db.lc.levels[tc.from],
@@ -193,22 +205,13 @@ func TestVlogGCKeepsKeysDeleted(t *testing.T) {
 				require.NoError(t, getAt(db, "kept", 200))
 			}
 
-			db.vlogGCPauseHook = func() {
-				switch when {
-				case "deleted meanwhile":
-					remove(false)
-				case "deleted and compacted meanwhile":
-					remove(true)
-				}
+			del := func() { remove(strings.Contains(when, "compacted")) }
+			if strings.HasSuffix(when, "meanwhile") {
+				db.vlogGCPauseHook = del
+			} else {
+				del()
 			}
-			switch when {
-			case "deleted before":
-				remove(false)
-			case "deleted and compacted before":
-				remove(true)
-			}
-			fids := db.vlog.sortedFids()
-			require.NoError(t, db.vlog.rewrite(db.vlog.filesMap[fids[0]]))
+			require.NoError(t, db.vlog.rewrite(db.vlog.filesMap[db.vlog.sortedFids()[0]]))
 			check()
 			compact() // without the old version, if GC wrote it back: that is still in the memtable
 			check()

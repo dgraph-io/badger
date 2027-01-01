@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -747,21 +748,7 @@ func (db *DB) Sync() error {
 func (db *DB) getMemTables() ([]*memTable, func()) {
 	db.lock.RLock()
 	defer db.lock.RUnlock()
-	return db.memTablesLocked()
-}
 
-// tryGetMemTables is getMemTables for compactions. They must not wait for db.lock, because
-// DropPrefix holds it while it waits for them.
-func (db *DB) tryGetMemTables() ([]*memTable, func(), bool) {
-	if !db.lock.TryRLock() {
-		return nil, nil, false
-	}
-	defer db.lock.RUnlock()
-	tables, decr := db.memTablesLocked()
-	return tables, decr, true
-}
-
-func (db *DB) memTablesLocked() ([]*memTable, func()) {
 	var tables []*memTable
 
 	// Mutable memtable does not exist in read-only mode, and while the DB closes.
@@ -782,6 +769,21 @@ func (db *DB) memTablesLocked() ([]*memTable, func()) {
 			tbl.DecrRef()
 		}
 	}
+}
+
+// memTablesMayHave checks if a memtable has the key, at its version or an older one. It is for
+// compactions: they must not wait for db.lock, as DropPrefix holds it while it waits for them.
+func (db *DB) memTablesMayHave(key []byte) bool {
+	if !db.lock.TryRLock() {
+		return true
+	}
+	defer db.lock.RUnlock()
+
+	has := func(mt *memTable) bool {
+		vs := mt.sl.Get(key)
+		return vs.Meta != 0 || vs.Value != nil
+	}
+	return db.mt != nil && has(db.mt) || slices.ContainsFunc(db.imm, has)
 }
 
 // get returns the value in memtable or disk for given key.

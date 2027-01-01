@@ -681,22 +681,16 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 	return false
 }
 
-// olderAbove checks if an older version of a key could be found once cd drops the key's delete marker.
-// Vlog GC writes old versions to the memtable, above their marker, and L0->L0 doesn't take all tables.
+// olderAbove checks if an older version of a key could be found once cd drops its delete marker or
+// expired version. Vlog GC writes old versions to the memtable, and L0->L0 doesn't take all tables.
 func (s *levelsController) olderAbove(marker []byte, cd compactDef) bool {
-	memTables, decr, ok := s.kv.tryGetMemTables()
-	if !ok {
+	if s.kv.memTablesMayHave(marker) {
 		return true
 	}
-	defer decr()
-	for _, mt := range memTables {
-		if vs := mt.sl.Get(marker); vs.Meta != 0 || vs.Value != nil {
-			return true
-		}
-	}
+	hash := y.Hash(y.ParseKey(marker))
 	// Other compactions move entries down meanwhile, so go from top to bottom, and through all levels.
 	for _, l := range s.levels {
-		if found, err := l.hasOlderAbove(marker, cd); found || err != nil {
+		if l.hasOlderAbove(marker, hash, cd) {
 			return true
 		}
 	}
