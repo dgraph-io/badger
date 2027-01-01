@@ -681,6 +681,28 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 	return false
 }
 
+// olderAbove checks if an older version of a key could be found once cd drops the key's delete marker.
+// Vlog GC writes old versions to the memtable, above their marker, and L0->L0 doesn't take all tables.
+func (s *levelsController) olderAbove(marker []byte, cd compactDef) bool {
+	memTables, decr, ok := s.kv.tryGetMemTables()
+	if !ok {
+		return true
+	}
+	defer decr()
+	for _, mt := range memTables {
+		if vs := mt.sl.Get(marker); vs.Meta != 0 || vs.Value != nil {
+			return true
+		}
+	}
+	// Other compactions move entries down meanwhile, so go from top to bottom, and through all levels.
+	for _, l := range s.levels {
+		if found, err := l.hasOlderAbove(marker, cd); found || err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // subcompact runs a single sub-compaction, iterating over the specified key-range only.
 //
 // We use splits to do a single compaction concurrently. If we have >= 3 tables
@@ -700,18 +722,8 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 	// that would affect the snapshot view guarantee provided by transactions.
 	discardTs := s.kv.orc.discardAtOrBelow()
 
-	// While a vlog GC rewrite is in flight, do not discard any version newer than
-	// the rewrite's start (gcDiscardTs is the DB's max committed version captured
-	// then). The rewrite may write a scanned value back, and a tombstone deleting
-	// that key — necessarily committed after the rewrite started, so with a version
-	// greater than gcDiscardTs — must survive to shadow the write-back; otherwise
-	// the deleted key reappears (#2286). The clamp is released when the rewrite
-	// finishes. Lowering discardTs only ever keeps more versions, so it is always
-	// safe; it costs deferred reclamation during a rewrite, nothing more.
-	if s.kv.gcActive.Load() {
-		if gcMax := s.kv.gcDiscardTs.Load(); gcMax > 0 && gcMax < discardTs {
-			discardTs = gcMax
-		}
+	if !cd.mayDiscard {
+		discardTs = 0
 	}
 
 	// Try to collect stats so that we can inform value log about GC. That would help us find which
@@ -841,10 +853,11 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 					case !isExpired && lastValidVersion:
 						// Add this key. We have set skipKey, so the following key versions
 						// would be skipped.
-					case hasOverlap:
-						// If this key range has overlap with lower levels, then keep the deletion
-						// marker with the latest version, discarding the rest. We have set skipKey,
-						// so the following key versions would be skipped.
+					case hasOverlap || s.olderAbove(it.Key(), cd):
+						// If this key range has overlap with lower levels, or an older version is
+						// above, then keep the deletion marker with the latest version, discarding
+						// the rest. We have set skipKey, so the following key versions would be
+						// skipped.
 					default:
 						// If no overlap, we can skip all the versions, by continuing here.
 						numSkips++
@@ -1109,6 +1122,9 @@ type compactDef struct {
 	thisSize int64
 
 	dropPrefixes [][]byte
+
+	// mayDiscard is false if a vlog GC rewrite was running when the compaction began.
+	mayDiscard bool
 }
 
 // addSplits can allow us to run multiple sub-compactions in parallel across the split key ranges.
@@ -1482,6 +1498,11 @@ func (s *levelsController) fillTables(cd *compactDef) bool {
 }
 
 func (s *levelsController) runCompactDef(id, l int, cd compactDef) (err error) {
+	// Hold gcMu until the new tables are in place.
+	if cd.mayDiscard = s.kv.gcMu.TryRLock(); cd.mayDiscard {
+		defer s.kv.gcMu.RUnlock()
+	}
+
 	if len(cd.t.fileSz) == 0 {
 		return errors.New("Filesizes cannot be zero. Targets are not set")
 	}

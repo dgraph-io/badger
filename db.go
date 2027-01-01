@@ -115,15 +115,9 @@ type DB struct {
 	blockWrites atomic.Int32
 	isClosed    atomic.Uint32
 
-	// gcActive is set while a vlog GC rewrite (scan + write-back) is in flight,
-	// and gcDiscardTs records the DB's max version captured at its start. While
-	// active, last-level compaction clamps its discard threshold to gcDiscardTs
-	// (see levelsController.subcompact) so it will not purge any version newer than
-	// the rewrite's start — in particular a tombstone for a key the rewrite is
-	// about to write back. That tombstone survives to shadow the write-back, so a
-	// key deleted mid-GC is not resurrected (#2286). Released when GC finishes.
-	gcActive    atomic.Bool
-	gcDiscardTs atomic.Uint64
+	// gcMu is held by a vlog GC rewrite, which puts old versions back on top of the LSM tree.
+	// Compactions only TryRLock it: without it, they run but discard nothing (#2286).
+	gcMu sync.RWMutex
 
 	orc              *oracle
 	bannedNamespaces *lockedKeys
@@ -594,8 +588,12 @@ func (db *DB) close() (err error) {
 	// offset problem: as we push into memtable, we update value offsets there.
 	if db.mt != nil {
 		if db.mt.sl.Empty() {
-			// Remove the memtable if empty.
-			db.mt.DecrRef()
+			// Remove the memtable if empty. Compactions still run and may look at it.
+			db.lock.Lock()
+			mt := db.mt
+			db.mt = nil
+			db.lock.Unlock()
+			mt.DecrRef()
 		} else {
 			db.opt.Debugf("Flushing memtable")
 			for {
@@ -749,11 +747,25 @@ func (db *DB) Sync() error {
 func (db *DB) getMemTables() ([]*memTable, func()) {
 	db.lock.RLock()
 	defer db.lock.RUnlock()
+	return db.memTablesLocked()
+}
 
+// tryGetMemTables is getMemTables for compactions. They must not wait for db.lock, because
+// DropPrefix holds it while it waits for them.
+func (db *DB) tryGetMemTables() ([]*memTable, func(), bool) {
+	if !db.lock.TryRLock() {
+		return nil, nil, false
+	}
+	defer db.lock.RUnlock()
+	tables, decr := db.memTablesLocked()
+	return tables, decr, true
+}
+
+func (db *DB) memTablesLocked() ([]*memTable, func()) {
 	var tables []*memTable
 
-	// Mutable memtable does not exist in read-only mode.
-	if !db.opt.ReadOnly {
+	// Mutable memtable does not exist in read-only mode, and while the DB closes.
+	if !db.opt.ReadOnly && db.mt != nil {
 		// Get mutable memtable.
 		tables = append(tables, db.mt)
 		db.mt.IncrRef()

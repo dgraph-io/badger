@@ -7,6 +7,7 @@ package badger
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -333,6 +334,44 @@ func (s *levelHandler) get(key []byte) (y.ValueStruct, error) {
 		}
 	}
 	return maxVs, decr()
+}
+
+// hasOlderAbove checks if this level has an older version of the key than the delete marker that cd
+// is about to drop, and that version could be found without the marker.
+func (s *levelHandler) hasOlderAbove(marker []byte, cd compactDef) (found bool, err error) {
+	tables, decr := s.getTableForKey(marker)
+	defer func() {
+		if decErr := decr(); err == nil {
+			err = decErr
+		}
+	}()
+
+	hash := y.Hash(y.ParseKey(marker))
+	var inTop, hasMarker bool
+	for _, th := range tables {
+		if th.DoesNotHave(hash) || slices.Contains(cd.bot, th) {
+			continue
+		}
+		it := th.NewIterator(0)
+		it.Seek(marker)
+		hasKey := it.Valid() && y.SameKey(marker, it.Key())
+		isMarker := hasKey && y.CompareKeys(marker, it.Key()) == 0
+		if err := it.Close(); err != nil {
+			return true, err
+		}
+		switch {
+		case !hasKey:
+		case isMarker:
+			hasMarker = true
+		case slices.Contains(cd.top, th):
+			inTop = true
+		default:
+			return true, nil
+		}
+	}
+	// runCompactDef replaces cd.bot before it deletes cd.top. If only cd.bot has the marker, a read in
+	// between would find the older version.
+	return inTop && !hasMarker, nil
 }
 
 // appendIterators appends iterators to an array of iterators, for merging.
