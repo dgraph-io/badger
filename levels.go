@@ -1771,9 +1771,6 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 			maxVs = vs
 		}
 	}
-	if len(maxVs.Value) > 0 {
-		y.NumGetsWithResultsAdd(s.kv.opt.MetricsEnabled, 1)
-	}
 	return maxVs, nil
 }
 

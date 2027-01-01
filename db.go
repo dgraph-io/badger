@@ -810,9 +810,13 @@ func (db *DB) get(key []byte) (y.ValueStruct, error) {
 		vs, err := db.getOnce(key)
 		// We read one level after the other. An old version that we found may have moved down meanwhile,
 		// and been dropped with its delete marker before we got to that one. So, look again.
-		if err != nil || discards == db.lc.discards.Load() {
-			return vs, err
+		if err == nil && discards != db.lc.discards.Load() {
+			continue
 		}
+		if len(vs.Value) > 0 {
+			y.NumGetsWithResultsAdd(db.opt.MetricsEnabled, 1)
+		}
+		return vs, err
 	}
 }
 
@@ -831,7 +835,6 @@ func (db *DB) getOnce(key []byte) (y.ValueStruct, error) {
 		}
 		// Found the required version of the key, return immediately.
 		if vs.Version == version {
-			y.NumGetsWithResultsAdd(db.opt.MetricsEnabled, 1)
 			return vs, nil
 		}
 		if maxVs.Version < vs.Version {
