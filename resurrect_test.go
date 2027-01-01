@@ -8,10 +8,13 @@ package badger
 import (
 	"bytes"
 	"errors"
+	"runtime/pprof"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dgraph-io/badger/v4/table"
@@ -130,6 +133,16 @@ func TestCompactionKeepsNeededDeleteMarker(t *testing.T) {
 	}
 }
 
+// readWaitsForLevel tells if the read of TestReadDuringCompactions waits for the lock of a level.
+func readWaitsForLevel() bool {
+	var stacks strings.Builder
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+	return slices.ContainsFunc(strings.Split(stacks.String(), "\n\n"), func(stack string) bool {
+		return strings.Contains(stack, "sync.(*RWMutex).RLock") &&
+			strings.Contains(stack, "(*levelHandler)") && strings.Contains(stack, "TestReadDuringCompactions")
+	})
+}
+
 // A read finds the old version in L0 and waits at L3. Before it gets to L6, compactions have moved
 // the version down and dropped it with its delete marker.
 func TestReadDuringCompactions(t *testing.T) {
@@ -157,7 +170,8 @@ func TestReadDuringCompactions(t *testing.T) {
 				l3.Lock()
 				got := make(chan error, 1)
 				go func() { got <- read(db) }()
-				time.Sleep(50 * time.Millisecond) // Until it waits for l3.
+				// Not require: the database can't close while l3 is locked.
+				assert.Eventually(t, readWaitsForLevel, 10*time.Second, time.Millisecond)
 				db.lc.discards.Add(1)
 				err := errors.Join(l6.replaceTables(l6.tables, nil), l0.deleteTables(l0.tables))
 				l3.Unlock()
