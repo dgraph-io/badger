@@ -7,6 +7,7 @@ package badger
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -118,11 +119,51 @@ func TestCompactionKeepsNeededDeleteMarker(t *testing.T) {
 				}
 				cd.t.baseLevel = tc.to
 				require.NoError(t, db.lc.runCompactDef(-1, tc.from, cd))
+				require.EqualValues(t, 1, db.lc.discards.Load())
 
 				require.ErrorIs(t, getAt(db, "foo", 10), ErrKeyNotFound)
 				vs, err := db.get(y.KeyWithTs([]byte("foo"), 10))
 				require.NoError(t, err)
 				require.Equal(t, tc.dropped, vs.Version == 0, "the marker is gone")
+			})
+		})
+	}
+}
+
+// A read finds the old version in L0 and waits at L3. Before it gets to L6, compactions have moved
+// the version down and dropped it with its delete marker.
+func TestReadDuringCompactions(t *testing.T) {
+	reads := map[string]func(db *DB) error{
+		"Get": func(db *DB) error { return getAt(db, "foo", 10) },
+		"iterator": func(db *DB) error {
+			txn := db.NewTransactionAt(10, false)
+			defer txn.Discard()
+			it := txn.NewIterator(DefaultIteratorOptions)
+			defer it.Close()
+			if it.Rewind(); it.Valid() {
+				return nil
+			}
+			return ErrKeyNotFound
+		},
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			opt := managedOptions("")
+			runBadgerTest(t, &opt, func(t *testing.T, db *DB) {
+				createAndOpen(db, []keyValVersion{{"foo", "old", 1, 0}}, 0)
+				createAndOpen(db, []keyValVersion{{"foo", "", 3, bitDelete}}, 6)
+				l0, l3, l6 := db.lc.levels[0], db.lc.levels[3], db.lc.levels[6]
+
+				l3.Lock()
+				got := make(chan error, 1)
+				go func() { got <- read(db) }()
+				time.Sleep(50 * time.Millisecond) // Until it waits for l3.
+				db.lc.discards.Add(1)
+				err := errors.Join(l6.replaceTables(l6.tables, nil), l0.deleteTables(l0.tables))
+				l3.Unlock()
+
+				require.NoError(t, err)
+				require.ErrorIs(t, <-got, ErrKeyNotFound)
 			})
 		})
 	}

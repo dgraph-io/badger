@@ -33,6 +33,8 @@ import (
 type levelsController struct {
 	nextFileID atomic.Uint64
 	l0stallsMs atomic.Int64
+	// discards counts the compactions that may have dropped versions. See DB.get.
+	discards atomic.Uint64
 
 	// The following are initialized once and const.
 	levels []*levelHandler
@@ -1558,6 +1560,11 @@ func (s *levelsController) runCompactDef(id, l int, cd compactDef) (err error) {
 		sizeNewTables = getSizes(newTables)
 		sizeOldTables = getSizes(cd.bot) + getSizes(cd.top)
 		y.NumBytesCompactionWrittenAdd(s.kv.opt.MetricsEnabled, nextLevel.strLevel, sizeNewTables)
+	}
+
+	if cd.mayDiscard {
+		// Before the new tables are in place, so that a read which misses a dropped marker notices.
+		s.discards.Add(1)
 	}
 
 	// See comment earlier in this function about the ordering of these ops, and the order in which

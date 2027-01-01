@@ -469,18 +469,28 @@ func (txn *Txn) NewIterator(opt IteratorOptions) *Iterator {
 	// Keep track of the number of active iterators.
 	txn.numIterators.Add(1)
 
-	// TODO: If Prefix is set, only pick those memtables which have keys with the prefix.
-	tables, decr := txn.db.getMemTables()
-	defer decr()
 	txn.db.vlog.incrIteratorCount()
 	var iters []y.Iterator
 	if itr := txn.newPendingWritesIterator(opt.Reverse); itr != nil {
 		iters = append(iters, itr)
 	}
-	for i := 0; i < len(tables); i++ {
-		iters = append(iters, tables[i].sl.NewUniIterator(opt.Reverse))
+	for n := len(iters); ; iters = iters[:n] {
+		discards := txn.db.lc.discards.Load()
+		// TODO: If Prefix is set, only pick those memtables which have keys with the prefix.
+		tables, decr := txn.db.getMemTables()
+		for i := 0; i < len(tables); i++ {
+			iters = append(iters, tables[i].sl.NewUniIterator(opt.Reverse))
+		}
+		decr()
+		iters = txn.db.lc.appendIterators(iters, &opt) // This will increment references.
+		if discards == txn.db.lc.discards.Load() {
+			break
+		}
+		// We may have an old version without its delete marker, see DB.get.
+		for _, itr := range iters[n:] {
+			_ = itr.Close()
+		}
 	}
-	iters = txn.db.lc.appendIterators(iters, &opt) // This will increment references.
 	res := &Iterator{
 		txn:    txn,
 		iitr:   table.NewMergeIterator(iters, opt.Reverse),

@@ -804,13 +804,25 @@ func (db *DB) get(key []byte) (y.ValueStruct, error) {
 	if db.IsClosed() {
 		return y.ValueStruct{}, ErrDBClosed
 	}
+	y.NumGetsAdd(db.opt.MetricsEnabled, 1)
+	for {
+		discards := db.lc.discards.Load()
+		vs, err := db.getOnce(key)
+		// We read one level after the other. An old version that we found may have moved down meanwhile,
+		// and been dropped with its delete marker before we got to that one. So, look again.
+		if err != nil || discards == db.lc.discards.Load() {
+			return vs, err
+		}
+	}
+}
+
+func (db *DB) getOnce(key []byte) (y.ValueStruct, error) {
 	tables, decr := db.getMemTables() // Lock should be released.
 	defer decr()
 
 	var maxVs y.ValueStruct
 	version := y.ParseTs(key)
 
-	y.NumGetsAdd(db.opt.MetricsEnabled, 1)
 	for i := 0; i < len(tables); i++ {
 		vs := tables[i].sl.Get(key)
 		y.NumMemtableGetsAdd(db.opt.MetricsEnabled, 1)
